@@ -29,13 +29,15 @@ import { classifyGpu, GPU_KIND_TEXT } from './gpu.js';
 import { QUALITY, CUSTOM_QUALITY, resolveQuality, mergeQuality, qualityName, suggestQuality } from './quality.js';
 import { createAutoScale } from './resolution.js';
 import { ENGINE_MEMBERS } from './members.js';
-import { sinAO, sinContorno, esCielo } from './flags.js';
+import { sinAO, sinContorno, esCielo, sinGI } from './flags.js';
 import { AMBIENT_DEFAULTS, mergeAmbient, lutKind } from './realism.js';
 import { createCascades } from './cascades.js';
 import { createLensPass } from './lens.js';
 import { HDRI_DEFAULTS, hdriKind, mergeHdri } from './hdri.js';
 import { GODRAYS_DEFAULTS, splitGodrays, godraysStatus } from './godrays.js';
 import { GodraysPass } from './godrays-pass.js';
+import { GI_DEFAULTS, PREVIEW_PROBES, mergeGi, giNeedsRebake, giBounds, giResolution, giBudget } from './gi.js';
+import { createProbes } from './probes.js';
 import * as V from './view.js';
 import * as G from './gestures.js';
 import { SCHEMES, KEYS } from './gestures.js';
@@ -146,6 +148,17 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   /** @type {THREE.WebGLRenderTarget | null} */ let ambEntorno = null;
   let ambListo = false, ambPedido = 0, ambReloj = 0;
   /** @type {Promise<any> | null} */ let ambCaptura = null;
+
+  // la iluminación global horneada (motor.gi): las opciones (null: apagada), las grillas de sondas,
+  // quién espera que termine el horneado y con qué modo se horneó (render o clay)
+  /** @type {import('./gi.js').GiOptions | null} */ let giOpts = null;
+  /** @type {ReturnType<typeof createProbes> | null} */ let giSondas = null;
+  /** @type {((s: any) => void)[]} */ let giEsperan = [];
+  /** @type {((fraction: number, state: any) => void) | null} */ let giAlAvanzar = null;
+  /** @type {import('./gi.js').Box | null} */ let giCaja = null;
+  let giAvance = 0, giPorCuadro = 4, giPedido = 0, giConPrevia = false;
+  /** @type {'render' | 'clay'} */ let giLook = 'render';
+  /** @type {string | null} */ let giRazon = null;
 
   /** Lo de la app, si no quiere colgarlo directo de la escena. */
   const content = new THREE.Group();
@@ -296,7 +309,7 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   function aplicarEntorno() {
     const capturado = !hdriTex && ambOpts?.environment && ambEntorno ? ambEntorno : null;
     scene.environment = hdriTex && hdriPmrem ? hdriPmrem.texture : capturado ? capturado.texture : entornoBase;
-    scene.environmentIntensity = hdriTex ? hdriOpts.intensity : capturado && ambOpts ? ambOpts.environmentIntensity : P.environment.intensity;
+    scene.environmentIntensity = (hdriTex ? hdriOpts.intensity : capturado && ambOpts ? ambOpts.environmentIntensity : P.environment.intensity) * (giOpts?.enabled ? giOpts.environment : 1);
     const rot = THREE.MathUtils.degToRad(hdriTex ? hdriOpts.rotation : 0);
     scene.environmentRotation.set(0, rot, 0);
     scene.backgroundRotation.set(0, rot, 0);
@@ -351,8 +364,10 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   /** La hemisférica del preset, menos lo que reemplaza la luz capturada. */
   function aplicarAmbiente() {
     const capturada = !!ambOpts && ambListo;
-    hemi.intensity = P.hemisphere.intensity * (capturada && ambOpts ? ambOpts.hemisphere : 1);
-    sonda.intensity = capturada && ambOpts ? ambOpts.intensity : 0;
+    // con la iluminación global, la grilla ya tiene la luz del cielo: queda una parte (gi.ambient)
+    const conGi = giOpts?.enabled ? giOpts.ambient : 1;
+    hemi.intensity = P.hemisphere.intensity * (capturada && ambOpts ? ambOpts.hemisphere : 1) * conGi;
+    sonda.intensity = (capturada && ambOpts ? ambOpts.intensity : 0) * conGi;
   }
   function estadoAmbiente() {
     return { active: !!ambOpts, ready: ambListo, ...(ambOpts ?? AMBIENT_DEFAULTS) };
@@ -410,6 +425,116 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
     aplicarAmbiente();
     aplicarEntorno();
     return estadoAmbiente();
+  }
+
+  // ---------- iluminación global horneada (gi.js, probes.js) ----------
+  function estadoGi() {
+    const st = giSondas?.state;
+    return {
+      ...(giOpts ?? { ...GI_DEFAULTS, enabled: false }),
+      active: !!giOpts?.enabled && !!st?.probes,
+      baking: !!st?.baking,
+      stage: st?.stage ?? null,
+      progress: st?.baking ? giAvance : st?.probes ? 1 : 0,
+      probes: st?.probes ?? 0,
+      grid: st?.resolution ?? null,
+      box: giCaja ? structuredClone(giCaja) : null,
+      previewMs: st?.previewMs != null ? Math.round(st.previewMs) : null,
+      ms: st?.ms != null ? Math.round(st.ms) : null,
+      look: giLook,
+      reason: giRazon,
+    };
+  }
+  /** Avisa a los que esperan el horneado. */
+  function giAvisar() {
+    const e = giEsperan; giEsperan = [];
+    const st = estadoGi();
+    for (const fn of e) fn(st);
+  }
+  function apagarGi() {
+    ++giPedido;
+    giSondas?.dispose();
+    giOpts = null; giCaja = null; giAvance = 0;
+    aplicarAmbiente(); aplicarEntorno();
+    giAvisar();
+  }
+  /** La caja de lo que se hornea y las dos resoluciones (vista previa y fina). */
+  function planGi() {
+    const o = /** @type {import('./gi.js').GiOptions} */ (giOpts);
+    const c = cajaDe(undefined);
+    const content = c.isEmpty() ? null : { min: /** @type {[number, number, number]} */ (c.min.toArray()), max: /** @type {[number, number, number]} */ (c.max.toArray()) };
+    const caja = giBounds(o.bounds, { content, area, floor: floor && vis.floor ? 0 : null });
+    const max = /** @type {ReturnType<typeof createProbes>} */ (giSondas).maxProbes;
+    const fine = giResolution(caja, o.resolution, { probes: o.probes, max });
+    const totalFina = fine[0] * fine[1] * fine[2];
+    const preview = o.preview && totalFina > PREVIEW_PROBES * 1.5 ? giResolution(caja, null, { probes: PREVIEW_PROBES, max }) : null;
+    return { caja, fine, preview };
+  }
+  /** Empieza a hornear (o vuelve a empezar): una Promise del estado cuando termina. */
+  async function hornearGi() {
+    const pedido = ++giPedido;
+    const espera = new Promise((ok) => giEsperan.push(ok));
+    try {
+      if (!giSondas) giSondas = createProbes({ renderer, scene, parent: estudio });
+      await giSondas.load();
+      giRazon = null;
+    } catch (e) {
+      giRazon = String(/** @type {Error} */ (e).message ?? e);
+      giAvisar();
+      throw e;
+    }
+    if (pedido !== giPedido || !giOpts?.enabled) return espera;   // llegó otro pedido mientras cargaba
+    giSondas.setIntensity(giOpts.intensity);
+    giSondas.setVisible(true);
+    giSondas.setHelper(giOpts.helper);
+    const { caja, fine, preview } = planGi();
+    giCaja = caja;
+    giLook = modo === 'clay' ? 'clay' : 'render';
+    giAvance = 0;
+    giConPrevia = !!preview;
+    giSondas.start({ bounds: caja, preview, fine, bounces: giOpts.bounces, size: giOpts.size, near: area / 1000, far: area * 16 });
+    return espera;
+  }
+  /**
+   * Prepara la escena para que las sondas la capturen y corre `capturar`: sin lo que no va (líneas,
+   * espejos, lo marcado noRender / noGI, la ayuda de las sondas), sin niebla, con las cascadas
+   * cubriendo toda la caja y, en clay, con el material de clay.
+   * @param {() => void} capturar
+   */
+  function alrededorGi(capturar) {
+    /** @type {THREE.Object3D[]} */ const escondidos = [];
+    scene.traverse((o) => { if (o.visible && sinGI(/** @type {any} */ (o))) { o.visible = false; escondidos.push(o); } });
+    const ayuda = giSondas?.helper;
+    if (ayuda?.visible) { ayuda.visible = false; escondidos.push(ayuda); }
+    const niebla = scene.fog;
+    scene.fog = null;
+    const caja = new THREE.Box3().set(new THREE.Vector3(...(giCaja?.min ?? [0, 0, 0])), new THREE.Vector3(...(giCaja?.max ?? [1, 1, 1])));
+    const deshacer = cascadas?.forBake(caja);
+    try {
+      if (modo === 'clay') conModo(capturar); else capturar();
+    } finally {
+      deshacer?.();
+      scene.fog = niebla;
+      for (const o of escondidos) o.visible = true;
+    }
+  }
+  /** Un pedazo del horneado por cuadro. @param {number} dt */
+  function pasoGi(dt) {
+    if (!giSondas?.state.baking || !giOpts?.enabled) return;
+    const n = giOpts.budget === 'auto' ? (giPorCuadro = giBudget(giPorCuadro, dt * 1000)) : giOpts.budget;
+    let r;
+    try { r = giSondas.step(n, alrededorGi); } catch (e) {
+      giSondas.cancel();
+      giRazon = String(/** @type {Error} */ (e).message ?? e);
+      console.error('gi: el horneado falló', e);
+      giAvisar();
+      return;
+    }
+    if (!r) return;
+    giAvance = !giConPrevia ? r.progress : r.stage === 'preview' ? r.progress * 0.1 : 0.1 + r.progress * 0.9;
+    if (!giSondas.state.baking) giAvance = 1;
+    try { giAlAvanzar?.(giAvance, estadoGi()); } catch (e) { console.error('gi.onProgress falló', e); }
+    if (!giSondas.state.baking) giAvisar();
   }
 
   // ---------- sombras en cascada ----------
@@ -678,6 +803,8 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
       ambCaptura = capturarAmbiente().catch((err) => console.error(err)).finally(() => { ambCaptura = null; });
     }
     lensPass.tick(dt, camera.aspect);
+    // antes de prepararCuadro: el horneado acomoda las cascadas a su modo, y prepararCuadro las vuelve a la cámara
+    pasoGi(dt);
     prepararCuadro();
     conModo(() => composer.render());
     if (overlay.children.length) {
@@ -1375,7 +1502,12 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
     /** @param {Mode} m */
     setMode(m) {
       if (!MODES.includes(m)) throw new Error(`modo desconocido: ${String(m)} (van ${MODES.join(', ')})`);
-      modo = m; aplicarModo(); return motor;
+      modo = m; aplicarModo();
+      // la luz horneada depende de los materiales: en clay se hornea con clay, y al volver, con los de verdad
+      // (normals, wireframe y matcap no tienen luz: no hace falta)
+      const look = m === 'clay' ? 'clay' : m === 'render' ? 'render' : giLook;
+      if (giOpts?.enabled && giSondas && look !== giLook) hornearGi().catch((e) => console.error(e));
+      return motor;
     },
 
     /**
@@ -1509,6 +1641,52 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
       if (!nuevas.environment && ambEntorno) { ambEntorno.dispose(); ambEntorno = null; aplicarEntorno(); }
       aplicarAmbiente();
       return capturarAmbiente();
+    },
+
+    /**
+     * La iluminación global horneada: una grilla de sondas de luz (LightProbeGridWebGL de three)
+     * que guarda la luz que llega a cada punto, rebotes incluidos, y la reparte en los materiales
+     * estándar por posición: el sangrado de color (un piso rojo tiñe la pared), rincones más oscuros.
+     * Se hornea de a pedazos (`budget` sondas por cuadro), primero una grilla gruesa y después la
+     * fina; mientras tanto queda la luz anterior. Con la grilla prendida, la ambiente del preset
+     * baja a `ambient` y el entorno a `environment` (la grilla ya tiene la luz del cielo).
+     *
+     *   await motor.gi({ enabled: true });                    // hornea y avisa cuando termina
+     *   motor.gi({ bounds: { min, max }, resolution: [24, 8, 24], bounces: 2 });
+     *   motor.gi({ intensity: 1.5 });                         // sin volver a hornear
+     *   await motor.gi.rebake();                              // cambió el sol: volver a hornear
+     *   motor.gi(null);                                       // apagarla y soltar lo horneado
+     *
+     * Opciones (ver gi.js): `enabled`, `bounds` ('auto' | 'content' | { min, max }), `resolution`
+     * ([nx, ny, nz], un espaciado o null), `probes`, `bounces`, `intensity`, `ambient`,
+     * `environment`, `preview`, `budget` ('auto' | sondas por cuadro), `size`, `helper`; y en la
+     * llamada, `rebake: true` y `onProgress(fracción, estado)`. Cambiar la caja, la resolución, los
+     * rebotes o `rebake` hornea de nuevo; lo demás no. Devuelve una Promise del estado cuando
+     * termina el horneado (o enseguida, si no hacía falta); sin argumentos, el estado:
+     * `{ …opciones, active, baking, stage, progress, probes, grid, box, previewMs, ms, look, reason }`.
+     * La luz no se rehornea sola: un cambio del sol (motor.tweak) se ve en la grilla al rehornear.
+     * @param {Partial<import('./gi.js').GiOptions> & { rebake?: boolean, onProgress?: ((fraction: number, state: any) => void) | null } | null} [o]
+     */
+    gi(o) {
+      if (o === undefined) return estadoGi();
+      if (o === null) { apagarGi(); return Promise.resolve(estadoGi()); }
+      const antes = giOpts;
+      const nuevas = mergeGi(giOpts ?? { ...GI_DEFAULTS }, o);
+      giOpts = nuevas;
+      if (o.onProgress !== undefined) giAlAvanzar = o.onProgress;
+      aplicarAmbiente(); aplicarEntorno();
+      if (!nuevas.enabled) {
+        ++giPedido;
+        giSondas?.cancel();
+        giSondas?.setVisible(false);
+        giAvisar();
+        return Promise.resolve(estadoGi());
+      }
+      if (giSondas) { giSondas.setIntensity(nuevas.intensity); giSondas.setHelper(nuevas.helper); giSondas.setVisible(true); }
+      const nunca = !giSondas?.state.probes && !giSondas?.state.baking;
+      if (!antes || !antes.enabled || o.rebake || nunca || giNeedsRebake(antes, nuevas)) return hornearGi();
+      if (giSondas?.state.baking) return new Promise((ok) => giEsperan.push(ok));
+      return Promise.resolve(estadoGi());
     },
 
     /**
@@ -1707,6 +1885,7 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
       Object.values(pisadores).forEach((m) => m.dispose());
       soltarHdri();
       soltarAmbiente();
+      giSondas?.dispose(); giSondas = null; giOpts = null;
       cascadas?.dispose(); cascadas = null;
       ponerLut(null, null, false);
       pmrem.dispose();
@@ -1717,6 +1896,8 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
     /** @param {{ print?: boolean }} [o] */
     help(o) { return help('Engine — cómo se ve la escena', ENGINE_MEMBERS, o); },
   };
+  /** Volver a hornear la iluminación global (lo mismo que gi({ rebake: true })). */
+  motor.gi.rebake = () => motor.gi({ rebake: true });
   aplicarCalidad();
   if (resolucionInicial !== 1) motor.resolution(resolucionInicial);
   return motor;

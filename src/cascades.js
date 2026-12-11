@@ -11,9 +11,20 @@
 //   - las cascadas siguen a la cámara que dibuja (perspectiva u ortográfica) y al sol del preset
 //     (dirección, color, intensidad), así un motor.tweak({ sun }) por cuadro se ve enseguida.
 // Al apagarlas, los materiales vuelven a como estaban.
+//
+// Además, el CSM reemplaza el trozo de shader de las luces de TODOS los materiales
+// (ShaderChunk.lights_fragment_begin), y el de three r187 viene sin la grilla de sondas de luz: con
+// cascadas, la iluminación global (motor.gi) no iluminaría nada. Acá se le pone el bloque de la
+// grilla que trae three (gi.js: csmChunkWithProbeGrid) y al soltar las cascadas el trozo vuelve a
+// ser el de three.
 import * as THREE from 'three';
 import { CSM } from 'three/addons/csm/CSM.js';
 import { cascadeBreaks } from './realism.js';
+import { csmChunkWithProbeGrid } from './gi.js';
+
+/** Los trozos de shader de three antes de cualquier CSM, y cuántas cascadas hay vivas (de todos los motores). */
+const TROZOS = { lights_fragment_begin: THREE.ShaderChunk.lights_fragment_begin, lights_pars_begin: THREE.ShaderChunk.lights_pars_begin };
+let vivas = 0;
 
 /** ¿Un material que recibe la luz del sol (y por lo tanto la parte el CSM)? @param {any} m */
 const recibeLuz = (m) => !!m && (m.isMeshStandardMaterial || m.isMeshPhongMaterial || m.isMeshLambertMaterial || m.isMeshToonMaterial || (m.isShaderMaterial && m.lights));
@@ -33,6 +44,8 @@ export function createCascades({ parent, area, cascades, mapSize, camera, radius
   });
   // las cascadas se funden en el borde, sin un escalón de nitidez a la vista
   csm.fade = true;
+  vivas++;
+  THREE.ShaderChunk.lights_fragment_begin = csmChunkWithProbeGrid(THREE.ShaderChunk.lights_fragment_begin, TROZOS.lights_fragment_begin);
 
   /** Lo que había en cada material antes de parchearlo, para dejarlo como estaba. */
   /** @type {Map<THREE.Material, { obc: any, key: any, alSoltar: () => void }>} */
@@ -116,6 +129,43 @@ export function createCascades({ parent, area, cascades, mapSize, camera, radius
       }
       csm.update();
     },
+    /**
+     * Para hornear la iluminación global (motor.gi): las sondas miran la escena con cámaras propias
+     * (cubos), y las cascadas están acomodadas a la cámara del visor. Mientras dura, la última
+     * cascada cubre toda la caja `box` y todos los materiales usan solo esa (los cortes de las demás
+     * quedan fuera de alcance). Devuelve cómo dejarlas como estaban.
+     * @param {THREE.Box3} box
+     */
+    forBake(box) {
+      const luces = csm.lights, n = luces.length, l = luces[n - 1], sc = l.shadow.camera;
+      const antes = {
+        pos: l.position.clone(), target: l.target.position.clone(), normalBias: l.shadow.normalBias,
+        cam: { left: sc.left, right: sc.right, top: sc.top, bottom: sc.bottom, near: sc.near, far: sc.far },
+        /** @type {[any, number[]][]} */ cortes: [],
+      };
+      const esfera = box.getBoundingSphere(new THREE.Sphere());
+      const r = Math.max(esfera.radius, area * 0.01);
+      l.target.position.copy(esfera.center);
+      l.position.copy(esfera.center).addScaledVector(csm.lightDirection, -r * 2);
+      Object.assign(sc, { left: -r, right: r, top: r, bottom: -r, near: r * 0.5, far: r * 3.5 });
+      sc.updateProjectionMatrix();
+      l.shadow.normalBias = ((2 * r) / l.shadow.mapSize.x) * 1.5;
+      l.updateMatrixWorld(); l.target.updateMatrixWorld();
+      for (const shader of csm.shaders.values()) {
+        if (!shader) continue;
+        const v = /** @type {THREE.Vector2[]} */ (shader.uniforms.CSM_cascades.value);
+        antes.cortes.push([v, v.flatMap((c) => [c.x, c.y])]);
+        // fuera de alcance (profundidad negativa) todas menos la última, que va de 0 a "infinito"
+        v.forEach((c, i) => (i < n - 1 ? c.set(-2, -2) : c.set(0, 1e9)));
+      }
+      return () => {
+        l.position.copy(antes.pos); l.target.position.copy(antes.target);
+        Object.assign(sc, antes.cam); sc.updateProjectionMatrix();
+        l.shadow.normalBias = antes.normalBias;
+        l.updateMatrixWorld(); l.target.updateMatrixWorld();
+        for (const [v, c] of antes.cortes) v.forEach((x, i) => x.set(c[i * 2], c[i * 2 + 1]));
+      };
+    },
     /** Cambia el tamaño de los mapas (la calidad). @param {number} n */
     setMapSize(n) {
       csm.shadowMapSize = n;
@@ -130,6 +180,8 @@ export function createCascades({ parent, area, cascades, mapSize, camera, radius
       for (const mat of [...parchados.keys()]) despegar(mat);
       csm.remove();
       for (const l of csm.lights) l.dispose();
+      // el CSM dejó su trozo de shader puesto: si no quedan otras cascadas, vuelve el de three
+      if (--vivas === 0) Object.assign(THREE.ShaderChunk, TROZOS);
     },
   };
 }
