@@ -3,7 +3,7 @@
 // examples/gi.html.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { GI_DEFAULTS, PREVIEW_PROBES, mergeGi, giNeedsRebake, giBounds, giResolution, giBudget, csmChunkWithProbeGrid } from '../src/gi.js';
+import { GI_DEFAULTS, PREVIEW_PROBES, mergeGi, giNeedsRebake, giBounds, giResolution, giBudget, giState, csmChunkWithProbeGrid } from '../src/gi.js';
 import { sinGI } from '../src/flags.js';
 
 test('mergeGi: los valores por defecto, lo que pisa y lo que no se guarda', () => {
@@ -125,4 +125,24 @@ test('sinGI: las sondas no ven guías, líneas ni espejos; un domo de shader sí
   assert.equal(sinGI(o({ userData: { noRender: true } })), true);
   assert.equal(sinGI(o({ isLine: true })), true);
   assert.equal(sinGI(o({ isReflector: true })), true);
+});
+
+test('giState: probes sigue siendo la opción pedida; lo horneado va en baked', () => {
+  const o = mergeGi(GI_DEFAULTS, { probes: 1500 });
+  const st = giState(o, { probes: 1440, baking: false, stage: null, resolution: [12, 8, 15], previewMs: 145.4, ms: 1170.6 }, { box: { min: [0, 0, 0], max: [1, 1, 1] }, look: 'render' });
+  assert.equal(st.probes, 1500);
+  assert.equal(st.baked, 1440);
+  assert.deepEqual(st.grid, [12, 8, 15]);
+  assert.equal(st.active, true);
+  assert.equal(st.progress, 1);
+  assert.equal(st.previewMs, 145);
+  assert.equal(st.ms, 1171);
+  // nunca horneada: la opción por defecto y nada horneado
+  const nada = giState(null, null);
+  assert.equal(nada.enabled, false);
+  assert.equal(nada.probes, GI_DEFAULTS.probes);
+  assert.equal(nada.baked, 0);
+  assert.equal(nada.active, false);
+  // horneando: el avance que se pasa
+  assert.equal(giState(o, { probes: 0, baking: true, stage: 'preview' }, { progress: 0.3 }).progress, 0.3);
 });

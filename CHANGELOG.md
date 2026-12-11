@@ -1,5 +1,47 @@
 # Cambios
 
+## 0.10.0-rc.1 (pre-release)
+
+Realismo, etapa 2: luz que rebota (iluminación global horneada) y three nuevo.
+
+- **Ruptura: three ≥ 0.187** (`peerDependencies`), three-gpu-pathtracer 0.0.28 justo (la última
+  con `WebGLPathTracer`) y three-mesh-bvh ≥ 0.10.1. `PCFShadowMap` con `shadow.radius` en lugar de
+  `PCFSoftShadowMap` (que three sacó), `HDRLoader` en lugar de `RGBELoader`, `THREE.Timer` en
+  lugar de `THREE.Clock`; los rayos leen el shadow map como `DepthTexture`. Los tres avisos que da
+  la 0.0.28 del path tracer (deprecado, `Clock`, `iridescenceThicknessRange`) se filtran mientras
+  arma el render, y solo esos. El importmap de los ejemplos y del README pasa a three 0.187.0.
+- **Iluminación global horneada** (`motor.gi`): una grilla de sondas de luz (`LightProbeGridWebGL`
+  de three, cargado a pedido) con rebotes y sangrado de color en los materiales con luz de three.
+  `await motor.gi({ enabled, bounds, resolution, probes, bounces, intensity, ambient, environment,
+  preview, budget, size, helper })`; `rebake: true` y `onProgress(fracción, estado)` van en la
+  llamada; `motor.gi.rebake()`; `motor.gi(null)` la apaga y suelta lo horneado; `motor.gi()` da el
+  estado (`{ …opciones, active, baking, stage, progress, baked, grid, box, previewMs, ms, look,
+  reason }`).
+- Horneado progresivo: `budget` sondas por cuadro (`'auto'` se ajusta para no bajar de ~30
+  cuadros por segundo), primero una vista previa de ~200 sondas y después la grilla fina; mientras
+  tanto queda la luz anterior. Un pedido nuevo corta al anterior.
+- Con la grilla prendida la ambiente del preset (hemisférica y la sonda de `motor.ambient`) baja a
+  `ambient` y el entorno a `environment` (0,1 de fábrica): la grilla ya tiene la luz del cielo.
+- Anda con sombras en cascada (se arregla el trozo de shader del CSM de three r187, que traía un
+  bloque viejo de la grilla y la dejaba sin efecto; el horneado estira las cascadas a toda la caja),
+  HDRI, `motor.ambient`, rayos, ortográfica y clay (en clay hornea con el material de clay; al
+  cambiar entre clay y render rehornea solo).
+- `userData.noGI`: lo que las sondas no ven (también lo `noRender`, líneas, puntos, sprites y
+  espejos).
+- No se rehornea sola con `motor.tweak({ sun })` ni al mover objetos: la app llama a
+  `gi.rebake()`. El render final (path tracing) no usa la grilla, un `ShaderMaterial` propio no la
+  recibe y lo metálico (`metalness` 1) no tiene difuso que iluminar.
+- `examples/gi.html`: una sala con ventana, piso rojo y pared verde, con el sol en controles
+  (rehornea al soltar), rebotes, cantidad de sondas, cascadas, ortográfica y ms de GPU; `?glb=URL`
+  carga un modelo propio. La sala usa `area` 450 para que la cámara de sombra del sol la cubra.
+- Costo (RTX 3060, 1080p): la sala hornea en 1,2–1,5 s (1440 sondas) y suma ~1 ms por cuadro en
+  media; una casa de 334 mallas, 1620 sondas en ~4,8 s, y suma ~0,3–0,7 ms.
+- Evaluados y no implementados: `SunLight` de three (sol con cascadas ajustadas a la vista, en el
+  renderer): se superpone con `quality({ cascades })` (CSM, que ya anda con la grilla y con los
+  rayos); pasarse a él queda para cuando el CSM de `three/addons` deje de servir. `unwrapUVs`
+  (desplegar UVs para lightmaps): un lightmap pide tocar la geometría de la app y hornear por
+  objeto; la grilla de sondas da luz indirecta sin tocar nada, y alcanza para lo que el motor muestra.
+
 ## 0.9.0-rc.1 (pre-release)
 
 Realismo, etapa 1: un look más fotográfico sin ruido, todo opcional y con el look de siempre por

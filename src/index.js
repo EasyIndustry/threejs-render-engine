@@ -36,7 +36,7 @@ import { createLensPass } from './lens.js';
 import { HDRI_DEFAULTS, hdriKind, mergeHdri } from './hdri.js';
 import { GODRAYS_DEFAULTS, splitGodrays, godraysStatus } from './godrays.js';
 import { GodraysPass } from './godrays-pass.js';
-import { GI_DEFAULTS, PREVIEW_PROBES, mergeGi, giNeedsRebake, giBounds, giResolution, giBudget } from './gi.js';
+import { GI_DEFAULTS, PREVIEW_PROBES, mergeGi, giNeedsRebake, giBounds, giResolution, giBudget, giState } from './gi.js';
 import { createProbes } from './probes.js';
 import * as V from './view.js';
 import * as G from './gestures.js';
@@ -429,21 +429,7 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
 
   // ---------- iluminación global horneada (gi.js, probes.js) ----------
   function estadoGi() {
-    const st = giSondas?.state;
-    return {
-      ...(giOpts ?? { ...GI_DEFAULTS, enabled: false }),
-      active: !!giOpts?.enabled && !!st?.probes,
-      baking: !!st?.baking,
-      stage: st?.stage ?? null,
-      progress: st?.baking ? giAvance : st?.probes ? 1 : 0,
-      probes: st?.probes ?? 0,
-      grid: st?.resolution ?? null,
-      box: giCaja ? structuredClone(giCaja) : null,
-      previewMs: st?.previewMs != null ? Math.round(st.previewMs) : null,
-      ms: st?.ms != null ? Math.round(st.ms) : null,
-      look: giLook,
-      reason: giRazon,
-    };
+    return giState(giOpts, giSondas?.state, { progress: giAvance, box: giCaja, look: giLook, reason: giRazon });
   }
   /** Avisa a los que esperan el horneado. */
   function giAvisar() {
@@ -1663,7 +1649,8 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
      * llamada, `rebake: true` y `onProgress(fracción, estado)`. Cambiar la caja, la resolución, los
      * rebotes o `rebake` hornea de nuevo; lo demás no. Devuelve una Promise del estado cuando
      * termina el horneado (o enseguida, si no hacía falta); sin argumentos, el estado:
-     * `{ …opciones, active, baking, stage, progress, probes, grid, box, previewMs, ms, look, reason }`.
+     * `{ …opciones, active, baking, stage, progress, baked, grid, box, previewMs, ms, look, reason }`
+     * (`probes` es la opción pedida; `baked`, cuántas sondas tiene la grilla horneada).
      * La luz no se rehornea sola: un cambio del sol (motor.tweak) se ve en la grilla al rehornear.
      * @param {Partial<import('./gi.js').GiOptions> & { rebake?: boolean, onProgress?: ((fraction: number, state: any) => void) | null } | null} [o]
      */

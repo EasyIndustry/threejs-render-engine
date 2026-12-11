@@ -159,6 +159,32 @@ export function giBudget(anterior, ms, { target = 30, min = 1, max = 256 } = {})
 }
 
 /**
+ * El estado de la iluminación global (lo que devuelve `motor.gi()` sin argumentos): las opciones
+ * tal cual se pidieron (`probes` sigue siendo la cantidad pedida) y lo horneado aparte: `baked`
+ * (cuántas sondas tiene la grilla que está puesta), `grid`, `box`, los tiempos y el avance.
+ * `st` es el estado del horneador (probes.js), o null si nunca horneó.
+ * @param {GiOptions | null} opts
+ * @param {{ probes?: number, baking?: boolean, stage?: string | null, resolution?: [number, number, number] | null, previewMs?: number | null, ms?: number | null } | null | undefined} st
+ * @param {{ progress?: number, box?: Box | null, look?: string | null, reason?: string | null }} [o]
+ */
+export function giState(opts, st, { progress = 0, box = null, look = null, reason = null } = {}) {
+  return {
+    ...(opts ?? { ...GI_DEFAULTS, enabled: false }),
+    active: !!opts?.enabled && !!st?.probes,
+    baking: !!st?.baking,
+    stage: st?.stage ?? null,
+    progress: st?.baking ? progress : st?.probes ? 1 : 0,
+    baked: st?.probes ?? 0,
+    grid: st?.resolution ?? null,
+    box: box ? structuredClone(box) : null,
+    previewMs: st?.previewMs != null ? Math.round(st.previewMs) : null,
+    ms: st?.ms != null ? Math.round(st.ms) : null,
+    look,
+    reason,
+  };
+}
+
+/**
  * El trozo de shader de luces que pone el CSM de three/addons (`CSMShader.lights_fragment_begin`)
  * con la grilla de sondas que espera three: el de r187 trae un bloque viejo (`#ifdef
  * USE_LIGHT_PROBES_GRID`, una función de dos argumentos que ya no existe) y, como el CSM reemplaza

@@ -158,7 +158,7 @@
     }
     setInterval(() => {
       const s = motor.gi();
-      const horneo = s.baking ? `horneando ${s.stage} ${(s.progress * 100).toFixed(0)} %` : `${s.probes} sondas (${s.grid?.join('×') ?? '-'}) · vista previa ${s.previewMs ?? '-'} ms · total ${s.ms ?? '-'} ms`;
+      const horneo = s.baking ? `horneando ${s.stage} ${(s.progress * 100).toFixed(0)} %` : `${s.baked} sondas (${s.grid?.join('×') ?? '-'}) · vista previa ${s.previewMs ?? '-'} ms · total ${s.ms ?? '-'} ms`;
       estado.textContent = `${motor.resolution().buffer} · GPU ${window.gpuMs().toFixed(2)} ms\nGI ${s.enabled ? 'sí' : 'no'} · ${horneo}${s.reason ? ` · ${s.reason}` : ''}`;
     }, 300);
   </script>

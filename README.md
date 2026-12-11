@@ -123,6 +123,85 @@ de three, sin `postprocessing` (ver [`THIRD_PARTY.md`](THIRD_PARTY.md)).
 
 Para probarlo: `examples/godrays.html` (una sala con ventanas y columnas, con el sol a contraluz).
 
+## Iluminación global
+
+```js
+await motor.gi({ enabled: true });                         // hornea y avisa cuando termina
+motor.gi({ bounds: { min, max }, resolution: [24, 8, 24], bounces: 2 });
+motor.gi({ intensity: 1.5 });                              // sin volver a hornear
+await motor.gi.rebake();                                   // cambió el sol o la escena: volver a hornear
+motor.gi();                                                // { …opciones, active, baking, progress, baked, grid, box, previewMs, ms, reason }
+motor.gi(null);                                            // apagarla y soltar lo horneado
+```
+
+Luz que rebota, horneada en una grilla de sondas de luz (`LightProbeGridWebGL` de three, que se
+carga a pedido): un piso rojo tiñe la pared y el techo, los rincones quedan más oscuros y lo que no
+ve el sol no queda negro. Cada sonda captura un cubo de la escena y guarda la luz que le llega; los
+materiales estándar la toman por posición, interpolando entre las sondas vecinas.
+
+- **Horneado progresivo:** se hornea de a pedazos, `budget` sondas por cuadro (`'auto'`: las que
+  entran sin bajar de ~30 cuadros por segundo), primero una grilla gruesa de vista previa (~200
+  sondas, en menos de un segundo) y después la fina; mientras tanto queda la luz anterior y el visor
+  sigue andando. La Promise de `gi()` se resuelve con el estado al terminar; `onProgress(fracción,
+  estado)` avisa en el camino. Un pedido nuevo corta al que está horneando.
+- **Opciones:** `bounds` (`'auto'`: lo de la app con un 10 % de margen, desde el piso; `'content'`:
+  la caja justa; o `{ min, max }`), `resolution` (`[nx, ny, nz]`, un espaciado en unidades de la
+  escena, o `null`: las que salen de `probes`, 1500 de fábrica), `bounces` (rebotes de más, 1),
+  `size` (el lado de cada cara del cubo, 16 px), `intensity`, `ambient` y `environment` (cuánto
+  queda de la ambiente y del entorno del preset con la grilla prendida: la grilla ya tiene la luz
+  del cielo; 0,1), `preview`, `budget` y `helper` (dibuja las sondas, para depurar). Cambiar la
+  caja, la resolución, la cantidad, los rebotes o `size` hornea de nuevo; `intensity`, `ambient`,
+  `environment`, `budget` y `helper`, no.
+- **El estado:** `probes` es la opción pedida; `baked`, cuántas sondas tiene la grilla horneada
+  (con 1500 pedidas pueden salir 1440: se reparten parejas en la caja), y `grid` cuántas por eje.
+- **No se rehornea sola.** Un `motor.tweak({ sun })` (un ciclo de día, un motor de clima) cambia la
+  luz directa enseguida, pero la indirecta sigue siendo la horneada: la app llama a `gi.rebake()`
+  cuando termina de mover el sol (en `examples/gi.html`, al soltar el control). Lo mismo si mueve o
+  agrega objetos, o cambia de preset. Pasar a clay (o volver) sí rehornea solo.
+- **La grilla cubre `bounds`.** Fuera de la caja no hay luz indirecta: queda la ambiente rebajada
+  (`ambient`), que se ve más oscura. Y la luz directa que capturan las sondas lleva las sombras del
+  sol: conviene que `area` cubra la escena entera, porque lo que queda fuera de la cámara de sombra
+  del sol de siempre (±0,9·`area`) no hace sombra y la luz se cuela (manchas de sol imposibles
+  adentro de una sala). Con cascadas (`quality({ cascades })`) el horneado las estira a toda la caja.
+- **Qué ven las sondas:** todo lo que se ve, salvo lo marcado `userData.noGI` o `noRender`, líneas,
+  puntos, sprites, espejos y la ayuda de las sondas; sin niebla.
+- **Con lo demás:** anda con sombras en cascada (el motor arregla el trozo de shader del CSM de
+  three, que trae un bloque viejo de la grilla), con `motor.ambient` (queda la parte `ambient` de
+  la sonda capturada), con un HDRI (las sondas lo ven y la grilla ilumina con él; `environment`
+  rebaja también sus reflejos), con los rayos (`godrays`), en perspectiva y en ortográfica. En
+  clay hornea con el material de clay (sin el sangrado de color de los materiales).
+- **Lo que no la recibe:** el render final (el path tracer calcula su propia luz y no usa la
+  grilla); un `ShaderMaterial` propio (la grilla entra por el trozo de luces de los materiales de
+  three: `MeshStandardMaterial`, `MeshPhysicalMaterial`, …); y lo metálico, que no
+  tiene difuso: con `metalness: 1` solo queda el reflejo del entorno, rebajado a `environment`, y
+  se ve oscuro (pasa con modelos glTF en `KHR_materials_pbrSpecularGlossiness`, que three no lee y
+  quedan con `metalness` 1).
+- **Costo**, medido en una RTX 3060 a 1920×1080 (timer query del post-proceso): la sala de
+  `examples/gi.html` (1440 sondas, 1 rebote) hornea la vista previa en 0,15–0,5 s y todo en
+  1,2–1,5 s; dibujar con la grilla suma ~1 ms por cuadro en media y ~0,5 ms en alta. Una casa de
+  334 mallas (`gi.html?glb=…`): vista previa ~0,4–0,6 s (162 sondas), 1620 sondas en ~4,8 s, 5103
+  en ~13 s; dibujar suma ~0,3–0,7 ms en media y nada medible en alta.
+
+Para probarlo: `examples/gi.html` (una sala con una ventana, piso rojo y una pared verde, con el
+sol en controles); `?glb=URL` carga un modelo propio.
+
+## Ruptura: three ≥ 0.187
+
+Desde la 0.10 el motor pide **three ≥ 0.187** (`peerDependencies`): la app tiene que subir three
+(y el importmap, ver abajo). Lo que cambia:
+
+- **Sombras:** `PCFSoftShadowMap` ya no existe en three; el motor usa `PCFShadowMap` con
+  `shadow.radius` (el borde suave de siempre). Una app que tocaba `renderer.shadowMap.type` a mano
+  tiene que pasar a `PCFShadowMap` o `VSMShadowMap`.
+- **HDRI:** los `.hdr` se cargan con `HDRLoader` (three sacó `RGBELoader`).
+- **Reloj:** el motor usa `THREE.Timer` en lugar de `THREE.Clock` (deprecado).
+- **Render final:** three-gpu-pathtracer **0.0.28** justo y three-mesh-bvh **0.10.1**. La 0.0.28
+  avisa en la consola que `WebGLPathTracer` está deprecado, usa un `THREE.Clock` y lee
+  `iridescenceThicknessRange`: el motor filtra esos tres avisos mientras arma el render (solo
+  esos; el resto pasa).
+- Los rayos leen el shadow map como `DepthTexture` (comparación por hardware) y la iluminación
+  global usa `LightProbeGridWebGL`: las dos cosas necesitan three 0.187.
+
 ## Estructura
 
 ```
@@ -137,11 +216,14 @@ src/
   lens.js         viñeta y grano
   godrays.js      las opciones de la luz volumétrica y cuándo se dibuja (puro)
   godrays-pass.js el pase de la luz volumétrica (port de three-good-godrays, licencia zlib)
+  gi.js           las opciones de la iluminación global, la caja y la grilla de sondas (puro)
+  probes.js       el horneado progresivo de la grilla de sondas (LightProbeGridWebGL)
+  flags.js        las marcas de userData (noEdge, noAO, noRender, noGI, sky) (puro)
   edges.js        el contorno fino de geometría (profundidad + normales, 1px)
   pathtracer.js   el render final (three-gpu-pathtracer)
   help.js         help(): la ayuda de la API
   members.js      la tabla de help() (pura: una prueba la compara con la API)
-examples/         una página para probarlo, godrays.html para la luz volumétrica, y examples/hdri/ con panoramas de prueba (CC0)
+examples/         una página para probarlo, godrays.html para la luz volumétrica, gi.html para la iluminación global, y examples/hdri/ con panoramas de prueba (CC0)
 test/             las pruebas, en Node
 ```
 
@@ -179,6 +261,7 @@ motor la sigue partiendo en una malla por grupo.
 | `userData.noEdge` | el objeto no sale en el contorno fino (piso, grilla, cotas, guías) |
 | `userData.noAO` | el objeto no entra en la oclusión ambiental |
 | `userData.noRender` | el objeto no sale en el render final |
+| `userData.noGI` | las sondas de la iluminación global no lo ven (`motor.gi`) |
 | `userData.sky` | el objeto es parte del cielo: entra en `motor.ambient({ source: 'sky' })` |
 | `motor.content` | un grupo para lo de la app (o directo en `motor.scene`) |
 | `motor.overlay` | una escena encima de todo y fuera del post-proceso: gizmos, manijas |
