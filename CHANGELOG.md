@@ -1,5 +1,24 @@
 # Cambios
 
+## 0.9.0-rc.1 (pre-release)
+
+- **Luz volumétrica** (`motor.godrays`): rayos de luz del sol en el aire, cortados por las sombras.
+  Port de three-good-godrays 0.12.2 al EffectComposer de three (sin `postprocessing`): un raymarch
+  por píxel contra el shadow map, a media resolución, un blur bilateral y un compuesto que sube los
+  rayos respetando los bordes de profundidad. Va justo después de la escena; apagado no cuesta nada.
+- Sección `godrays` nueva en los presets: `null` en studio, warm y dark (**no cambia su look**).
+  Un preset propio la prende con `{ godrays: { density, maxDensity, distanceAttenuation, color,
+  edgeStrength, edgeRadius, blur } }` (lo que no dice sale de los valores por defecto).
+  `color: null` sigue al color y la intensidad del sol.
+- Ajustes de calidad nuevos: `godrays` (baja false, media y alta true), `godraysSteps` (24, 40,
+  60) y `godraysResolution` (0.25, 0.5, 0.5). Una calidad guardada de antes sigue andando (lo que
+  no trae sale de su base).
+- `godrays({ light })`: otra `DirectionalLight` o `PointLight` con sombra en lugar del sol (para
+  sombras en cascada u otra luz de la app).
+- Solo en el modo `render` y con sombras; el render final (path tracing) no tiene rayos.
+- `examples/godrays.html`: una sala con ventanas, techo y columnas, con el sol a contraluz.
+- `THIRD_PARTY.md` con la licencia zlib de three-good-godrays.
+
 ## 0.8.0-rc.2 (pre-release)
 
 - Arreglo en táctil: con `touch: { 1: null, 2: 'pan-zoom' }` (un dedo para la app, dos para la

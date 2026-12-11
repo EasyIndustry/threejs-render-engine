@@ -56,6 +56,45 @@ motor.help();                                   // todo lo que hay
   three es *peer*, y three-gpu-pathtracer solo hace falta si se usa `render()` (se carga
   la primera vez que se pide).
 
+## Luz volumétrica
+
+```js
+motor.godrays({ enabled: true });                       // la luz del sol en el aire, cortada por las sombras
+motor.godrays({ density: 3, maxDensity: 0.5 });          // el look: va al preset (preset.godrays)
+motor.godrays({ raymarchSteps: 60, resolution: 0.5 });   // lo costoso: va a la calidad
+motor.godrays();                                         // { enabled, active, reason, density, …, light }
+```
+
+Rayos de luz (*god rays*) con un raymarch por píxel contra el shadow map del sol: se ven donde el
+aire está iluminado y se cortan donde algo hace sombra (ventanas, columnas, árboles). Es un port
+de [three-good-godrays](https://github.com/Ameobea/three-good-godrays) 0.12.2 al EffectComposer
+de three, sin `postprocessing` (ver [`THIRD_PARTY.md`](THIRD_PARTY.md)).
+
+- **El look va en el preset** (`preset.godrays`, `null` = sin rayos; así vienen los de fábrica,
+  para no cambiar su look): `density` (cuánta niebla junta un rayo que cruza toda el `area`: escala
+  con ella), `maxDensity` (de 0 a 1, el tope), `distanceAttenuation` (cuánto se apagan lejos de
+  la luz), `color` (`null`: el color del sol por su intensidad, así sigue a `motor.tweak({ sun })`
+  de un motor de clima; un atardecer anaranjado da rayos anaranjados), `edgeStrength` y
+  `edgeRadius` (1 o 2: cuánto respetan los bordes al subir de resolución) y `blur` (`true`,
+  `false` o `{ variance, kernelSize }`, el blur bilateral).
+- **Lo costoso va en la calidad:** `quality({ godrays, godraysSteps, godraysResolution })`. Baja no
+  los permite; media 40 pasos a media resolución; alta 60. `godrays({ enabled: true })` los prende
+  en el preset y en la calidad; `enabled: false` los saca del preset.
+- **Cuándo se dibujan:** solo en el modo `render` (en clay, normals, wireframe y matcap no) y
+  con sombras (`show({ shadows })`, `preset.sun.shadows`, `quality({ shadows })`). `godrays().reason`
+  dice qué falta: `'preset'`, `'quality'`, `'mode'` o `'shadows'`. Apagados no cuestan nada.
+- El volumen de los rayos es el de la cámara de sombra del sol (el `area`). Andan con fondo liso,
+  cielo, HDRI y un domo de cielo que no escribe profundidad (cuenta como lejano), en perspectiva y
+  en ortográfica, con selección, contornos y `snapshot()`.
+- **Otra luz:** `motor.godrays({ light: miLuz })` usa una `DirectionalLight` o `PointLight` con
+  `castShadow` en lugar del sol (por ejemplo una cascada de unas sombras CSM, la más grande);
+  `light: null` vuelve al sol.
+- **El render final (path tracing) no tiene rayos:** son un efecto del visor.
+- Costo medido en una RTX 3060 (escena de `examples/godrays.html`): ~0,5 ms por cuadro a 1080p
+  y ~2,2 ms a 4K con la calidad media; ~1 ms y ~3 ms con la alta.
+
+Para probarlo: `examples/godrays.html` (una sala con ventanas y columnas, con el sol a contraluz).
+
 ## Estructura
 
 ```
@@ -65,11 +104,13 @@ src/
   gestures.js     qué hace cada gesto y cada tecla: esquemas three, cad, blender (puro)
   presets.js      los presets (puro: sin three)
   hdri.js         las opciones del entorno HDRI y el formato del archivo (puro)
+  godrays.js      las opciones de la luz volumétrica y cuándo se dibuja (puro)
+  godrays-pass.js el pase de la luz volumétrica (port de three-good-godrays, licencia zlib)
   edges.js        el contorno fino de geometría (profundidad + normales, 1px)
   pathtracer.js   el render final (three-gpu-pathtracer)
   help.js         help(): la ayuda de la API
   members.js      la tabla de help() (pura: una prueba la compara con la API)
-examples/         una página para probarlo, y examples/hdri/ con panoramas de prueba (CC0)
+examples/         una página para probarlo, godrays.html para la luz volumétrica, y examples/hdri/ con panoramas de prueba (CC0)
 test/             las pruebas, en Node
 ```
 
@@ -137,4 +178,5 @@ clase de problema para cualquier app. Qué entra y cómo se evalúa un pedido es
 
 ## Licencia
 
-MIT
+MIT. `src/godrays-pass.js` es una versión alterada de three-good-godrays (zlib): ver
+[`THIRD_PARTY.md`](THIRD_PARTY.md).
