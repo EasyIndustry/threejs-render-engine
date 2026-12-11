@@ -11,7 +11,11 @@
 // escena), así el mismo preset sirve en cm, en mm o en m: el motor escala sombras, grilla y
 // niebla con ella.
 //
+// `godrays` es la luz volumétrica (ver godrays.js): null en los de fábrica, para no cambiar su look.
+//
 // Puro: no importa three ni DOM.
+
+import { GODRAYS_DEFAULTS, mergeGodrays } from './godrays.js';
 
 /**
  * @typedef {{
@@ -28,6 +32,7 @@
  *   edges: { enabled: boolean, normalThreshold: number, depthThreshold: number, darken: number },
  *   bloom: { strength: number, radius: number, threshold: number },
  *   ao: { radius: number, intensity: number },
+ *   godrays: import('./godrays.js').GodraysLook | null,
  *   render: { bounces: number, sky: string, ground: string, environmentIntensity: number },
  *   camera: { duration: number, easing: string, damping: number, margin: number },
  * }} Preset
@@ -48,6 +53,7 @@ const STUDIO = {
   edges: { enabled: false, normalThreshold: 0.7, depthThreshold: 0.6, darken: 0.55 },
   bloom: { strength: 0.8, radius: 0.4, threshold: 1 },
   ao: { radius: 0.03, intensity: 1 },
+  godrays: null,
   render: { bounces: 5, sky: '#ffffff', ground: '#9a9aa2', environmentIntensity: 1 },
   camera: { duration: 450, easing: 'ease-in-out', damping: 0.12, margin: 1.15 },
 };
@@ -67,6 +73,7 @@ const WARM = {
   edges: { enabled: false, normalThreshold: 0.7, depthThreshold: 0.6, darken: 0.55 },
   bloom: { strength: 0.8, radius: 0.4, threshold: 1 },
   ao: { radius: 0.03, intensity: 1 },
+  godrays: null,
   render: { bounces: 5, sky: '#fff6ea', ground: '#b8987a', environmentIntensity: 1 },
   camera: { duration: 450, easing: 'ease-in-out', damping: 0.12, margin: 1.15 },
 };
@@ -86,6 +93,7 @@ const DARK = {
   edges: { enabled: false, normalThreshold: 0.7, depthThreshold: 0.6, darken: 0.55 },
   bloom: { strength: 0.8, radius: 0.4, threshold: 1 },
   ao: { radius: 0.03, intensity: 1 },
+  godrays: null,
   render: { bounces: 5, sky: '#3a3f4a', ground: '#0c0c0f', environmentIntensity: 1 },
   camera: { duration: 450, easing: 'ease-in-out', damping: 0.12, margin: 1.15 },
 };
@@ -110,10 +118,11 @@ export function mergePreset(base, over = {}) {
     if (!(k in base)) throw new Error(`clave de preset desconocida: ${k} (van ${Object.keys(base).join(', ')})`);
     const b = /** @type {Record<string, any>} */ (base)[k];
     if (v === null) {
-      if (!['sky', 'fog', 'floor', 'grid'].includes(k)) throw new Error(`${k} no se puede apagar con null`);
+      if (!['sky', 'fog', 'floor', 'grid', 'godrays'].includes(k)) throw new Error(`${k} no se puede apagar con null`);
       out[k] = null;
     } else if (plano(v)) {
-      const desde = plano(b) ? b : /** @type {Record<string, any>} */ (PRESETS.studio)[k];
+      const desde = plano(b) ? b : /** @type {Record<string, any>} */ (PRESETS.studio)[k] ?? (k === 'godrays' ? GODRAYS_DEFAULTS : null);
+      if (k === 'godrays') { out[k] = mergeGodrays(/** @type {any} */ (desde), v); continue; }
       for (const kk of Object.keys(v)) if (!(kk in desde)) throw new Error(`clave desconocida: ${k}.${kk} (van ${Object.keys(desde).join(', ')})`);
       out[k] = { ...structuredClone(desde), ...structuredClone(v) };
     } else {
