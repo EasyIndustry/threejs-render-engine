@@ -1,5 +1,44 @@
 # Cambios
 
+## 0.9.0-rc.1 (pre-release)
+
+Realismo, etapa 1: un look más fotográfico sin ruido, todo opcional y con el look de siempre por
+defecto (ningún preset ni calidad de fábrica cambia).
+
+- **Tone mapping como dato del preset:** `preset.toneMapping`: `'aces'` (el de siempre, el de los
+  tres de fábrica), `'agx'`, `'neutral'`, `'linear'`, `'reinhard'`, `'cineon'` o `'none'`
+  (`TONE_MAPPINGS`). `motor.tweak({ toneMapping: 'agx' })`. El render final usa el mismo.
+- **Sombras del sol en cascada (CSM):** `motor.quality({ cascades: 2 | 3 | 4 })` (0 de fábrica:
+  la sombra única). Cada cascada es un mapa de `shadowMapSize`: nítida cerca de la cámara y lejos,
+  en una escena de cualquier tamaño (escala con `area`). Sigue al sol del preset en cada cuadro
+  (un `tweak({ sun })` se ve enseguida) y a la cámara que dibuja, también en ortográfica. El motor
+  parchea solo los materiales que reciben luz (los nuevos también, una sola vez; un
+  `onBeforeCompile` propio se encadena y no comparte programa con otros) y los deja como estaban
+  al apagarlas. Con cascadas, las sombras se dibujan una vez por cuadro y no una vez por pasada.
+  En el render final vuelve el sol de una sola luz. Sin sombras (`show({ shadows: false })`) no
+  hay cascadas.
+- **Luz ambiente desde la escena:** `motor.ambient({ source, position, intensity, hemisphere,
+  environment, environmentIntensity, every, size })` captura un cubo desde un punto, con solo el
+  cielo (`source: 'sky'`: el fondo y lo marcado con `userData.sky`, o el `Sky` de three) o con
+  todo (`'scene'`), y lo vuelve una `LightProbe` que reemplaza (`hemisphere: 0`) o se suma a la
+  hemisférica; con `environment: true`, también el entorno que se refleja (un HDRI manda sobre él).
+  `every: N` recaptura cada N segundos; cada llamada con opciones captura (una Promise);
+  `ambient(null)` vuelve a la hemisférica. `LightProbeGenerator` se carga a pedido.
+- **Efectos de cámara** (`preset.effects` y `motor.effects()`, apagados de fábrica): LUT (`.cube`
+  / `.3dl` por URL, cargado a pedido, o una `Data3DTexture` de la app) con `lutIntensity`, viñeta,
+  grano y profundidad de campo (`BokehPass`; `focus`: `'target'`, una distancia o un punto
+  `[x, y, z]`; `aperture` relativa a la distancia de foco). Orden: escena → AO → contorno fino →
+  DOF → bloom → selección → tone mapping → LUT → viñeta y grano. Si el LUT no carga, queda el que
+  había y la Promise se rechaza.
+- `pathTrace` acepta `prepare()` (lo usa el motor para cambiar las cascadas por el sol).
+- **Para la etapa siguiente (three nuevo):** el motor usa `PCFSoftShadowMap`, que three **depreca
+  en r186**; al subir de versión hay que pasar a `PCFShadowMap` (con `shadow.radius`) o
+  `VSMShadowMap`. Y el CSM de `three/addons` cambia en las versiones nuevas (`CSMShadowNode` para
+  WebGPU): revisar `src/cascades.js`.
+- Limitaciones: el render final no lleva LUT, viñeta, grano ni DOF (es la imagen del path tracer),
+  ni la luz ambiente capturada (usa el HDRI o el degradé del preset). La captura de ambient lee
+  la GPU (unos ms): con `every` chico se nota en una placa lenta.
+
 ## 0.8.0-rc.2 (pre-release)
 
 - Arreglo en táctil: con `touch: { 1: null, 2: 'pan-zoom' }` (un dedo para la app, dos para la

@@ -56,6 +56,35 @@ motor.help();                                   // todo lo que hay
   three es *peer*, y three-gpu-pathtracer solo hace falta si se usa `render()` (se carga
   la primera vez que se pide).
 
+## Realismo
+
+Un look más fotográfico, todo opcional (los presets y calidades de fábrica se ven como siempre):
+
+```js
+motor.tweak({ toneMapping: 'agx' });               // 'aces' (de fábrica) | 'agx' | 'neutral' | 'linear' | …
+motor.quality({ cascades: 3 });                   // sombra del sol en cascadas: nítida cerca y lejos
+await motor.ambient({ source: 'sky', every: 2 }); // la luz ambiente sale del cielo de la app
+await motor.effects({ lut: 'luts/calido.cube', vignette: 0.4, grain: 0.2 });
+motor.effects({ dof: true, focus: [0, 50, 0] });  // profundidad de campo con foco en un punto
+```
+
+- **Tone mapping** (`preset.toneMapping`): AgX quema los blancos con suavidad y no vira los
+  colores saturados (el look de arquitectura); `neutral` respeta el color base de los materiales.
+- **Sombras en cascada** (`quality({ cascades: 2 | 3 | 4 })`): para escenas grandes (`area` de
+  miles): cada cascada es un mapa de `shadowMapSize`. Sigue al sol del preset (un `tweak({ sun })`
+  por cuadro, como un ciclo de día) y a la cámara, también en ortográfica. El motor parchea los
+  materiales de la escena solo; un `onBeforeCompile` propio sigue andando.
+- **Luz ambiente capturada** (`motor.ambient`): captura el entorno en un cubo y lo vuelve una sonda
+  de luz que reemplaza (o se suma a) la hemisférica, y si se pide el entorno que se refleja. Con
+  `source: 'sky'` entra solo el fondo y lo marcado con `userData.sky` (un domo de cielo propio de
+  la app; el `Sky` de three cuenta solo); con `'scene'`, todo lo que se ve.
+- **Efectos de cámara** (`preset.effects`, `motor.effects()`): LUT `.cube` / `.3dl` (o una
+  `Data3DTexture`), viñeta, grano y profundidad de campo (`focus`: `'target'`, una distancia o un
+  punto). Van en el visor, `snapshot()` incluido; el render final no los lleva.
+
+En `examples/index.html` está todo en la barra de abajo; `?grande` arma una escena de área 3000
+para las cascadas, y `bench(n)` en la consola mide los ms por cuadro sin vsync.
+
 ## Estructura
 
 ```
@@ -65,6 +94,9 @@ src/
   gestures.js     qué hace cada gesto y cada tecla: esquemas three, cad, blender (puro)
   presets.js      los presets (puro: sin three)
   hdri.js         las opciones del entorno HDRI y el formato del archivo (puro)
+  realism.js      opciones de ambient, cortes de las cascadas y formato de LUT (puro)
+  cascades.js     la sombra del sol en cascadas (CSM) y el parche de los materiales
+  lens.js         viñeta y grano
   edges.js        el contorno fino de geometría (profundidad + normales, 1px)
   pathtracer.js   el render final (three-gpu-pathtracer)
   help.js         help(): la ayuda de la API
@@ -102,6 +134,7 @@ three < 0.180). Las 0.0.25 en adelante piden three ≥ 0.185 y three-mesh-bvh �
 | `userData.noEdge` | el objeto no sale en el contorno fino (piso, grilla, cotas, guías) |
 | `userData.noAO` | el objeto no entra en la oclusión ambiental |
 | `userData.noRender` | el objeto no sale en el render final |
+| `userData.sky` | el objeto es parte del cielo: entra en `motor.ambient({ source: 'sky' })` |
 | `motor.content` | un grupo para lo de la app (o directo en `motor.scene`) |
 | `motor.overlay` | una escena encima de todo y fuera del post-proceso: gizmos, manijas |
 | `motor.onFrame(fn)` | algo que corre en cada cuadro (etiquetas CSS2D, animaciones) |
