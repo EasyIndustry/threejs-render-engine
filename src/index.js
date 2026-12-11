@@ -190,8 +190,11 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   // luz volumétrica (godrays.js): justo después de la escena, que deja su color y su profundidad
   /** La luz de los rayos: el sol, o la que pasó la app (godrays({ light })). @type {import('./godrays-pass.js').GodraysLight | null} */
   let luzRayos = null;
-  const estadoRayos = () => godraysStatus({ look: P.godrays, quality: Q.godrays, mode: modo, shadows: (luzRayos ?? sun).castShadow });
-  const rayosPass = new GodraysPass({ area, camera: () => activa, light: () => luzRayos ?? sun, look: () => P.godrays, steps: () => Q.godraysSteps, scale: () => Q.godraysResolution, active: () => estadoRayos().active });
+  // con cascadas, el sol de siempre no se dibuja ni actualiza su sombra: los rayos usan la cascada
+  // más grande (la que cubre toda la zona); una luz propia de la app manda sobre las dos
+  const luzDeRayos = () => luzRayos ?? (cascadas ? cascadas.lights[cascadas.lights.length - 1] : sun);
+  const estadoRayos = () => godraysStatus({ look: P.godrays, quality: Q.godrays, mode: modo, shadows: luzDeRayos().castShadow });
+  const rayosPass = new GodraysPass({ area, camera: () => activa, light: () => luzDeRayos(), look: () => P.godrays, steps: () => Q.godraysSteps, scale: () => Q.godraysResolution, active: () => estadoRayos().active });
   composer.addPass(rayosPass);
   // oclusión ambiental (GTAO): los rincones, las uniones y lo que apoya en el piso se oscurecen
   // donde la luz del ambiente casi no llega. Justo después de la escena, antes de contornos y bloom.

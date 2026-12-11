@@ -52,6 +52,7 @@ defecto (ningún preset ni calidad de fábrica cambia).
 - `godrays({ light })`: otra `DirectionalLight` o `PointLight` con sombra en lugar del sol (para
   sombras en cascada u otra luz de la app).
 - Solo en el modo `render` y con sombras; el render final (path tracing) no tiene rayos.
+- Con sombras en cascada, los rayos usan solos la cascada más grande (el sol de siempre deja de actualizar su sombra).
 - `examples/godrays.html`: una sala con ventanas, techo y columnas, con el sol a contraluz.
 - `THIRD_PARTY.md` con la licencia zlib de three-good-godrays.
 
