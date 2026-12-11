@@ -34,6 +34,8 @@ import { AMBIENT_DEFAULTS, mergeAmbient, lutKind } from './realism.js';
 import { createCascades } from './cascades.js';
 import { createLensPass } from './lens.js';
 import { HDRI_DEFAULTS, hdriKind, mergeHdri } from './hdri.js';
+import { GODRAYS_DEFAULTS, splitGodrays, godraysStatus } from './godrays.js';
+import { GodraysPass } from './godrays-pass.js';
 import * as V from './view.js';
 import * as G from './gestures.js';
 import { SCHEMES, KEYS } from './gestures.js';
@@ -185,6 +187,12 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   composer.setSize(w0, h0);
   const renderPass = new RenderPass(scene, camera);
   composer.addPass(renderPass);
+  // luz volumétrica (godrays.js): justo después de la escena, que deja su color y su profundidad
+  /** La luz de los rayos: el sol, o la que pasó la app (godrays({ light })). @type {import('./godrays-pass.js').GodraysLight | null} */
+  let luzRayos = null;
+  const estadoRayos = () => godraysStatus({ look: P.godrays, quality: Q.godrays, mode: modo, shadows: (luzRayos ?? sun).castShadow });
+  const rayosPass = new GodraysPass({ area, camera: () => activa, light: () => luzRayos ?? sun, look: () => P.godrays, steps: () => Q.godraysSteps, scale: () => Q.godraysResolution, active: () => estadoRayos().active });
+  composer.addPass(rayosPass);
   // oclusión ambiental (GTAO): los rincones, las uniones y lo que apoya en el piso se oscurecen
   // donde la luz del ambiente casi no llega. Justo después de la escena, antes de contornos y bloom.
   const aoPass = new GTAOPass(scene, camera, w0, h0);
@@ -1513,6 +1521,29 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
         if (carga) return carga.then(() => estadoEfectos());
       }
       return estadoEfectos();
+    },
+
+    /**
+     * La luz volumétrica (god rays): la luz del sol que se ve en el aire, cortada por las sombras.
+     * `{ enabled, density, maxDensity, distanceAttenuation, color, edgeStrength, edgeRadius, blur }`
+     * es el look (va al preset: `preset.godrays`, null apagado); `raymarchSteps` y `resolution`
+     * son de la calidad (godraysSteps, godraysResolution). `enabled: true` lo prende (y lo permite
+     * en la calidad), `false` lo saca del preset. `light`: otra luz con sombra (DirectionalLight o
+     * PointLight) en lugar del sol; null vuelve al sol. Sin argumentos, devuelve cómo está.
+     * @param {Partial<import('./godrays.js').GodraysLook> & { enabled?: boolean, raymarchSteps?: number, resolution?: number, light?: import('./godrays-pass.js').GodraysLight | null }} [g]
+     */
+    godrays(g) {
+      if (g) {
+        const { enabled, look, quality, light, hasLight } = splitGodrays(g);
+        const l = /** @type {any} */ (light);
+        if (hasLight && l !== null && l !== undefined && !((l.isDirectionalLight || l.isPointLight) && l.shadow)) throw new TypeError('godrays.light: va una DirectionalLight o PointLight con sombra (castShadow), o null para el sol');
+        if (enabled && !Q.godrays) quality.godrays = true;
+        if (Object.keys(quality).length) cambiarCalidad(quality);
+        if (hasLight) luzRayos = l ?? null;
+        if (enabled === false) P = mergePreset(P, { godrays: null });
+        else if (enabled || Object.keys(look).length) P = mergePreset(P, { godrays: look });
+      }
+      return { ...estadoRayos(), ...structuredClone(P.godrays ?? GODRAYS_DEFAULTS), raymarchSteps: Q.godraysSteps, resolution: Q.godraysResolution, light: luzRayos ? 'custom' : 'sun' };
     },
 
     /**

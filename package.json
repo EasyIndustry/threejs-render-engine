@@ -10,7 +10,7 @@
     ".": "./src/index.js",
     "./presets": "./src/presets.js"
   },
-  "files": ["src", "examples", "!examples/hdri/*.hdr", "LICENSE", "README.md"],
+  "files": ["src", "examples", "!examples/hdri/*.hdr", "LICENSE", "THIRD_PARTY.md", "README.md"],
   "scripts": {
     "test": "node --test"
   },

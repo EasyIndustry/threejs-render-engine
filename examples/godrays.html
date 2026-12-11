@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Luz volumétrica</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+        "three/examples/jsm/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+        "three-mesh-bvh": "https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.8.3/build/index.module.js",
+        "three-gpu-pathtracer": "https://cdn.jsdelivr.net/npm/three-gpu-pathtracer@0.0.23/build/index.module.js"
+      }
+    }
+  </script>
+  <style>
+    html, body { height: 100%; margin: 0; overflow: hidden; font: 13px system-ui, sans-serif; }
+    #barra { position: absolute; left: 12px; top: 12px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; max-width: calc(100% - 24px); }
+    #barra button, #barra select { font: inherit; padding: 5px 9px; border-radius: 6px; border: 1px solid #0003; background: #fffd; cursor: pointer; }
+    #barra label { background: #fffd; padding: 4px 8px; border-radius: 6px; border: 1px solid #0003; }
+    #barra input[type=range] { width: 90px; vertical-align: middle; }
+    #ms { position: absolute; left: 12px; bottom: 12px; background: #000a; color: #fff; padding: 4px 8px; border-radius: 6px; font: 12px ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <div id="barra">
+    <button id="rayos">rayos: sí</button>
+    <select id="preset"></select>
+    <select id="calidad"><option>baja</option><option selected>media</option><option>alta</option></select>
+    <select id="modo"></select>
+    <label>sol <input id="sol" type="range" min="4" max="70" value="22" /></label>
+    <label>densidad <input id="densidad" type="range" min="0" max="6" step="0.1" value="2" /></label>
+    <button id="domo">domo de cielo</button>
+    <button id="proyeccion">ortográfica</button>
+  </div>
+  <div id="ms"></div>
+  <script type="module">
+    import * as THREE from 'three';
+    import { createEngine, PRESETS, MODES } from '../src/index.js';
+
+    const area = 250;
+    const motor = createEngine(document.body, { preset: 'warm', area, quality: 'media' });
+    window.motor = motor;
+    motor.show({ sky: true, fog: false });
+    const mat = (color) => new THREE.MeshStandardMaterial({ color, roughness: 0.8 });
+
+    // una pared con ventanas, un techo y una fila de columnas: dejan pasar rayos a contraluz
+    const pared = new THREE.Group();
+    const muro = mat('#c9b79c');
+    const W = 260, H = 140, z = -70, e = 8;
+    const bloque = (w, h, x, y) => { const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, e), muro); m.position.set(x, y, z); pared.add(m); };
+    bloque(W, 30, 0, H - 15);           // dintel
+    bloque(W, 40, 0, 20);               // antepecho
+    for (let i = 0; i <= 5; i++) bloque(14, H - 70, -W / 2 + 7 + i * ((W - 14) / 5), 75);   // parantes entre ventanas
+    for (let i = 0; i < 6; i++) {
+      const c = new THREE.Mesh(new THREE.CylinderGeometry(6, 6, 120, 32), mat('#e2d6c2'));
+      c.position.set(-100 + i * 40, 60, 20);
+      pared.add(c);
+    }
+    // un techo: adentro solo entra el sol que pasa por las ventanas
+    const techo = new THREE.Mesh(new THREE.BoxGeometry(W + 140, 10, 300), muro);
+    techo.position.set(0, H + 5, z + 150 - e / 2);
+    pared.add(techo);
+    for (const x of [-W / 2 - 4, W / 2 + 4]) {   // paredes de los costados
+      const c = new THREE.Mesh(new THREE.BoxGeometry(e, H + 10, 300), muro);
+      c.position.set(x, (H + 10) / 2, z + 150);
+      pared.add(c);
+    }
+    const mesa = new THREE.Mesh(new THREE.BoxGeometry(70, 4, 40), mat('#8a6a4a'));
+    mesa.position.set(0, 40, 60);
+    pared.add(mesa);
+    pared.traverse((o) => { if (o.isMesh) o.castShadow = o.receiveShadow = true; });
+    motor.content.add(pared);
+
+    // un domo de cielo que NO escribe profundidad (cuenta como lejano)
+    const domo = new THREE.Mesh(new THREE.SphereGeometry(area * 8, 32, 16), new THREE.MeshBasicMaterial({ color: '#9cc3e8', side: THREE.BackSide, depthWrite: false, fog: false }));
+    domo.userData.noEdge = domo.userData.noRender = true;
+    domo.visible = false;
+    motor.scene.add(domo);
+
+    motor.godrays({ enabled: true });
+    motor.view.set({ position: [95, 55, 215], target: [-20, 50, -40] });
+
+    // el sol: más bajo, más anaranjado (como un motor de clima con tweak)
+    const sol = document.getElementById('sol');
+    function ponerSol() {
+      const alt = +sol.value, r = THREE.MathUtils.degToRad(alt);
+      const t = Math.min(1, Math.max(0, (alt - 4) / 40));
+      const color = new THREE.Color('#ff7a2a').lerp(new THREE.Color('#fff4e0'), t);
+      motor.tweak({ sun: { direction: [Math.cos(r) * 0.12, Math.sin(r), -Math.cos(r)], color: '#' + color.getHexString(), intensity: 1.6 + 1.2 * t } });
+    }
+    sol.oninput = ponerSol;
+    ponerSol();
+
+    const preset = document.getElementById('preset'), modo = document.getElementById('modo');
+    preset.innerHTML = Object.keys(PRESETS).map((p) => `<option ${p === 'warm' ? 'selected' : ''}>${p}</option>`).join('');
+    modo.innerHTML = MODES.map((m) => `<option>${m}</option>`).join('');
+    preset.onchange = () => { motor.setPreset(preset.value); motor.godrays({ enabled: true }); ponerSol(); };
+    modo.onchange = () => { motor.mode = modo.value; };
+    document.getElementById('calidad').onchange = (ev) => motor.quality(ev.target.value);
+    const rayos = document.getElementById('rayos');
+    rayos.onclick = () => { const on = !motor.godrays().enabled; motor.godrays({ enabled: on }); rayos.textContent = `rayos: ${on ? 'sí' : 'no'}`; };
+    document.getElementById('densidad').oninput = (ev) => motor.godrays({ density: +ev.target.value });
+    document.getElementById('domo').onclick = () => { domo.visible = !domo.visible; };
+    const proy = document.getElementById('proyeccion');
+    proy.onclick = () => { const o = motor.view.projection() === 'orthographic'; motor.view.projection(o ? 'perspective' : 'orthographic'); proy.textContent = o ? 'ortográfica' : 'perspectiva'; };
+
+    // ms de GPU por cuadro del post-proceso entero (escena + rayos + …), con EXT_disjoint_timer_query_webgl2
+    const gl = motor.renderer.getContext();
+    const ext = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+    const ms = document.getElementById('ms');
+    const muestras = [];
+    window.gpuMs = () => (muestras.length ? muestras.reduce((a, b) => a + b, 0) / muestras.length : NaN);
+    window.resetMs = () => { muestras.length = 0; };
+    if (ext) {
+      const pendientes = [];
+      const render = motor.composer.render.bind(motor.composer);
+      motor.composer.render = (dt) => {
+        const q = gl.createQuery();
+        gl.beginQuery(ext.TIME_ELAPSED_EXT, q);
+        render(dt);
+        gl.endQuery(ext.TIME_ELAPSED_EXT);
+        pendientes.push(q);
+        while (pendientes.length && gl.getQueryParameter(pendientes[0], gl.QUERY_RESULT_AVAILABLE)) {
+          const p = pendientes.shift();
+          if (!gl.getParameter(ext.GPU_DISJOINT_EXT)) { muestras.push(gl.getQueryParameter(p, gl.QUERY_RESULT) / 1e6); if (muestras.length > 120) muestras.shift(); }
+          gl.deleteQuery(p);
+        }
+      };
+      setInterval(() => { const g = motor.godrays(); ms.textContent = `${motor.resolution().buffer} · GPU ${window.gpuMs().toFixed(2)} ms · rayos ${g.active ? 'sí' : `no (${g.reason})`}`; }, 500);
+    } else ms.textContent = 'sin EXT_disjoint_timer_query_webgl2';
+  </script>
+</body>
+</html>
