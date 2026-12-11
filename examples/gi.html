@@ -47,12 +47,14 @@
     import * as THREE from 'three';
     import { createEngine, PRESETS, MODES } from '../src/index.js';
 
-    const area = 250;
+    const glb = new URLSearchParams(location.search).get('glb');
+    // la zona de trabajo tiene que cubrir la sala entera (5 m de fondo): la sombra del sol de siempre
+    // cubre ±0.9·area alrededor del origen, y lo que queda afuera no hace sombra (la luz se cuela)
+    const area = glb ? 250 : 450;
     const motor = createEngine(document.body, { preset: 'studio', area, quality: 'media' });
     window.motor = motor;
     motor.show({ sky: true, fog: false, grid: false });
     const mat = (color, roughness = 0.9) => new THREE.MeshStandardMaterial({ color, roughness });
-    const glb = new URLSearchParams(location.search).get('glb');
 
     if (glb) {
       const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
