@@ -3,6 +3,8 @@
 //   userData.noEdge     no sale en el contorno fino (piso, grilla, cotas, guías)
 //   userData.noAO       no entra en la oclusión ambiental
 //   userData.noRender   no sale en el render final (path tracing)
+//   userData.sky        es parte del cielo: entra en la luz ambiente capturada con
+//                       motor.ambient({ source: 'sky' }) (el `Sky` de three cuenta solo)
 //
 // Un espejo (`Reflector` de three, `isReflector`) dibuja la escena reflejada en su
 // onBeforeRender, o sea en CADA render que lo incluye: en las pasadas auxiliares (aristas, AO,
@@ -26,6 +28,9 @@ export const sinContorno = (o) => !!o.isReflector;
 
 /** Fuera de la oclusión ambiental. @param {Objeto} o */
 export const sinAO = (o) => !!(o.userData.noAO || o.isReflector);
+
+/** ¿Es parte del cielo (entra en la captura de ambient con source 'sky')? @param {Objeto & { isSky?: boolean }} o */
+export const esCielo = (o) => !!(o.userData.sky || o.isSky);
 
 /** Fuera del render final: lo marcado, lo que no es superficie y lo de shader propio. @param {Objeto} o */
 export function sinRender(o) {
