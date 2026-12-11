@@ -54,6 +54,12 @@ const TONOS = {
   linear: THREE.LinearToneMapping, reinhard: THREE.ReinhardToneMapping, cineon: THREE.CineonToneMapping, none: THREE.NoToneMapping,
 };
 
+/**
+ * El radio del filtro de las sombras, en texeles del mapa: con PCFShadowMap de three ≥ r186 (un disco
+ * de Vogel de 5 muestras con PCF por hardware), 2 da un borde parecido al PCFSoftShadowMap de antes.
+ */
+const SOMBRA_SUAVE = 2;
+
 /** Los modos de vista. 'render' es la escena con sus materiales; los otros pisan el material de todo. */
 export const MODES = /** @type {readonly Mode[]} */ (Object.freeze(['render', 'clay', 'wireframe', 'normals', 'matcap']));
 
@@ -96,7 +102,8 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   const prBase = pixelRatio ?? Math.min(window.devicePixelRatio, 2);
   renderer.setPixelRatio(prBase);
   renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  // PCF (PCFSoftShadowMap ya no existe desde r186): la suavidad sale de shadow.radius (SOMBRA_SUAVE)
+  renderer.shadowMap.type = THREE.PCFShadowMap;
   // el tone mapping sale del preset (preset.toneMapping, 'aces' en los de fábrica)
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   if (!esCanvas) container.appendChild(renderer.domElement);
@@ -154,6 +161,7 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   const hemi = new THREE.HemisphereLight();
   const sun = new THREE.DirectionalLight();
   sun.shadow.bias = -0.0004;
+  sun.shadow.radius = SOMBRA_SUAVE;
   estudio.add(hemi, sun, sun.target);
   /** La sombra del sol en cascadas (quality({ cascades })): con ellas, el sol de arriba no se dibuja. @type {ReturnType<typeof createCascades> | null} */
   let cascadas = null;
@@ -409,7 +417,7 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   function aplicarCascadas() {
     const quiere = Q.cascades > 0 && P.sun.shadows && vis.shadows && Q.shadows;
     if (cascadas && (!quiere || cascadas.csm.cascades !== Q.cascades)) { cascadas.dispose(); cascadas = null; }
-    if (quiere && !cascadas) cascadas = createCascades({ parent: estudio, area, cascades: Q.cascades, mapSize: Q.shadowMapSize, camera: activa });
+    if (quiere && !cascadas) cascadas = createCascades({ parent: estudio, area, cascades: Q.cascades, mapSize: Q.shadowMapSize, camera: activa, radius: SOMBRA_SUAVE });
     if (cascadas) cascadas.setMapSize(Q.shadowMapSize);
     // con cascadas, ellas son el sol (una luz por cascada); el sol de siempre queda para el render final
     sun.visible = !cascadas;
@@ -525,7 +533,7 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   async function cargarHdri(url, tipo) {
     const kind = hdriKind(url, tipo);
     try {
-      if (kind === 'hdr') return await new (await import('three/addons/loaders/RGBELoader.js')).RGBELoader().loadAsync(url);
+      if (kind === 'hdr') return await new (await import('three/addons/loaders/HDRLoader.js')).HDRLoader().loadAsync(url);
       if (kind === 'exr') return await new (await import('three/addons/loaders/EXRLoader.js')).EXRLoader().loadAsync(url);
       const t = await new THREE.TextureLoader().loadAsync(url);
       t.colorSpace = THREE.SRGBColorSpace;
@@ -658,9 +666,9 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   // ---------- el cuadro ----------
   /** @type {Set<(dt: number) => void>} */
   const alCuadro = new Set();
-  const reloj = new THREE.Clock();
-  renderer.setAnimationLoop(() => {
-    const dt = reloj.getDelta();
+  const reloj = new THREE.Timer();
+  renderer.setAnimationLoop((t) => {
+    const dt = reloj.update(t).getDelta();
     if (auto) { const n = auto.sample(dt * 1000); if (n !== null) aplicarEscala(n); }
     pasoVista(dt);
     ajustarNiebla();

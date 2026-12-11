@@ -151,11 +151,11 @@ test/             las pruebas, en Node
 <script type="importmap">
   {
     "imports": {
-      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
-      "three/examples/jsm/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
-      "three-mesh-bvh": "https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.8.3/build/index.module.js",
-      "three-gpu-pathtracer": "https://cdn.jsdelivr.net/npm/three-gpu-pathtracer@0.0.23/build/index.module.js"
+      "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+      "three/examples/jsm/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+      "three-mesh-bvh": "https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.10.1/build/index.module.js",
+      "three-gpu-pathtracer": "https://cdn.jsdelivr.net/npm/three-gpu-pathtracer@0.0.28/build/index.module.js"
     }
   }
 </script>
@@ -164,8 +164,13 @@ test/             las pruebas, en Node
 Las tres últimas entradas son solo para `render()`. three-gpu-pathtracer importa
 `three/examples/jsm/…` (no `three/addons/`), por eso va esa entrada aparte.
 
-**Versiones.** Con three 0.170 va three-gpu-pathtracer **0.0.23** (la última que acepta
-three < 0.180). Las 0.0.25 en adelante piden three ≥ 0.185 y three-mesh-bvh ≥ 0.9.15.
+**Versiones.** El motor pide three **≥ 0.187** (la grilla de sondas de `motor.gi`, el shadow map como
+`DepthTexture` que leen los rayos, `HDRLoader`, `Timer`). Para `render()` va three-gpu-pathtracer
+**0.0.28** justo: es la última con `WebGLPathTracer` (la 0.0.29 lo saca y deja solo el de WebGPU),
+con three-mesh-bvh 0.10.1. La 0.0.28 avisa en la consola que `WebGLPathTracer` está deprecado, usa
+un `THREE.Clock` y lee `iridescenceThicknessRange`: el motor calla esos tres avisos mientras arma el
+render (y solo esos). Sigue numerando mal los grupos de una malla con varios materiales, así que el
+motor la sigue partiendo en una malla por grupo.
 
 ## Lo que el motor hace por la app
 

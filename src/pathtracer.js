@@ -28,12 +28,26 @@ const cargar = () => (modulo ??= import('three-gpu-pathtracer').catch((e) => {
   throw new Error(`no se pudo cargar three-gpu-pathtracer (¿está en el importmap, junto con "three/examples/jsm/"?): ${e.message}`);
 }));
 
+/**
+ * Avisos de three-gpu-pathtracer 0.0.28 (la última con WebGLPathTracer) que la app no puede
+ * arreglar: que la clase está deprecada (se va en la 0.0.29, que solo trae WebGPUPathTracer), el
+ * THREE.Clock que usa adentro (deprecado en r183) y el `iridescenceThicknessRange` que lee de cada
+ * MeshPhysicalMaterial (deprecado en r187). Se callan solo esos, solo mientras corre `fn`.
+ */
+const AVISOS_DE_LA_LIBRERIA = [/WebGLPathTracer: This class has been deprecated/, /Clock: This module has been deprecated/, /iridescenceThicknessRange/];
+/** @template T @param {() => T} fn @returns {T} */
+function sinAvisosDeLaLibreria(fn) {
+  const warn = console.warn;
+  console.warn = (...a) => { if (!AVISOS_DE_LA_LIBRERIA.some((r) => r.test(String(a[0])))) warn.apply(console, a); };
+  try { return fn(); } finally { console.warn = warn; }
+}
+
 /** El navegador pinta entre tanda y tanda de muestras. */
 const cuadro = () => new Promise((r) => requestAnimationFrame(() => r(undefined)));
 
 /**
  * Una malla con varios materiales, partida en una malla por grupo, cada una con su material.
- * three-gpu-pathtracer (hasta la 0.0.23 al menos) numera los grupos de la escena junta por
+ * three-gpu-pathtracer (hasta la 0.0.28 al menos: verificado con tres cajas de seis grupos) numera los grupos de la escena junta por
  * malla pero despliega los arrays de materiales, así que una malla con varios materiales corre
  * los índices de todas las que vienen después: una pieza toma el material de otra. De a una
  * por grupo, cada malla tiene un solo material y la cuenta da.
@@ -110,7 +124,7 @@ export async function pathTrace(ctx, opts = {}) {
   cielo.bottomColor.set(p.render.ground);
   cielo.update();
 
-  const tracer = new WebGLPathTracer(renderer);
+  const tracer = sinAvisosDeLaLibreria(() => new WebGLPathTracer(renderer));
   tracer.renderDelay = 0;
   tracer.fadeDuration = 0;
   tracer.minSamples = 0;
@@ -150,7 +164,7 @@ export async function pathTrace(ctx, opts = {}) {
   const deshacer = ctx.prepare?.();
   try {
     // síncrono: setSceneAsync pide un worker de BVH aparte, y para un render a pedido no vale la pena
-    tracer.setScene(scene, camera);
+    sinAvisosDeLaLibreria(() => tracer.setScene(scene, camera));
   } finally {
     scene.remove(reemplazos);
     // solo la geometría propia de cada parte: los atributos son los de la malla original
@@ -174,8 +188,9 @@ export async function pathTrace(ctx, opts = {}) {
     }
     return await new Promise((ok, mal) => renderer.domElement.toBlob((b) => (b ? ok(b) : mal(new Error('no se pudo sacar la imagen'))), type));
   } finally {
-    // tracer.dispose() de la 0.0.23 falla (usa un _renderQuad que no existe), y no hace falta:
-    // perder el contexto de este renderer propio suelta todo lo que el tracer subió a la GPU
+    // desde la 0.0.24 dispose() anda; igual, perder el contexto de este renderer propio suelta
+    // todo lo que el tracer subió a la GPU
+    tracer.dispose();
     cielo.dispose();
     renderer.dispose();
     renderer.forceContextLoss();

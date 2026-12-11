@@ -32,7 +32,9 @@
 //     ni dithering. El color por defecto es el de la luz por su intensidad / π.
 //   - `edgeRadius` (1: 2×2 muestras, 2: 4×4) y `edgeStrength` (sigma de profundidad 0.04 /
 //     edgeStrength) controlan el upsampling; sin pasos adaptativos, sin modo de depuración y sin
-//     las ramas de profundidad logarítmica o invertida (three 0.170 con shadow map RGBA).
+//     las ramas de profundidad logarítmica o invertida.
+//   - El shadow map se lee de la DepthTexture de la luz (three ≥ r186), con comparación por
+//     hardware si es PCF (sampler2DShadow / samplerCubeShadow), en vez del RGBA empaquetado.
 //   - `density` va por unidad de `area` (la zona de trabajo del motor).
 import * as THREE from 'three';
 import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
@@ -54,7 +56,13 @@ uniform mat4 cameraProjectionMatrixInv;
 uniform mat4 cameraMatrixWorld;
 uniform float cameraFar;
 uniform vec3 lightPos;
+#if defined(IS_POINT_LIGHT)
+uniform samplerCubeShadow shadowMap;
+#elif defined(SHADOW_COMPARE)
+uniform sampler2DShadow shadowMap;
+#else
 uniform sampler2D shadowMap;
+#endif
 uniform float texelSizeY;
 uniform float lightCameraNear;
 uniform float lightCameraFar;
@@ -74,49 +82,38 @@ vec3 viewPosAt(vec2 ndc, float ndcZ) {
   return v.xyz / v.w;
 }
 
-#if defined(IS_POINT_LIGHT)
-// dirección desde la luz -> coordenada en el shadow map de una luz puntual (cubo desplegado 4x2)
-vec2 cubeToUV(vec3 v) {
-  vec3 absV = abs(v);
-  float scaleToCube = 1.0 / max(absV.x, max(absV.y, absV.z));
-  absV *= scaleToCube;
-  v *= scaleToCube * (1.0 - 2.0 * texelSizeY);
-  vec2 planar = v.xy;
-  float almostATexel = 1.5 * texelSizeY;
-  float almostOne = 1.0 - almostATexel;
-  if (absV.z >= almostOne) {
-    if (v.z > 0.0) planar.x = 4.0 - v.x;
-  } else if (absV.x >= almostOne) {
-    float signX = sign(v.x);
-    planar.x = v.z * signX + 2.0 * signX;
-  } else if (absV.y >= almostOne) {
-    float signY = sign(v.y);
-    planar.x = v.x + 2.0 * signY + 2.0;
-    planar.y = v.z * signY - 2.0;
-  }
-  return vec2(0.125, 0.25) * planar + vec2(0.375, 0.75);
-}
-#endif
-
-// x: 1 si está en sombra; y: distancia a la luz
+// x: 1 si está en sombra; y: distancia a la luz. El shadow map es la DepthTexture de la luz (three
+// ≥ r186): con PCF se compara por hardware (sampler…Shadow) y la respuesta es cuánto se ve la luz.
 vec2 inShadow(vec3 worldPos) {
   #if defined(IS_POINT_LIGHT)
-  vec2 shadowMapUV = cubeToUV(normalize(worldPos - lightPos));
+  vec3 lightToPos = worldPos - lightPos;
+  float lightDist = length(lightToPos);
+  vec3 absV = abs(lightToPos);
+  float viewZ = max(max(absV.x, absV.y), absV.z);
+  if (viewZ > lightCameraFar || viewZ < lightCameraNear) return vec2(1.0, lightDist);
+  #if defined(SHADOW_COMPARE)
+  // cada cara del cubo guarda la profundidad (perspectiva) a lo largo de su eje: a + b / z
+  float range = lightCameraFar - lightCameraNear;
+  float dp = lightCameraFar / range - lightCameraNear * lightCameraFar / (range * viewZ);
+  float lit = texture(shadowMap, vec4(lightToPos / lightDist, dp));
+  return vec2(1.0 - lit, lightDist);
+  #else
+  return vec2(0.0, lightDist);
+  #endif
   #else
   vec4 lightSpacePos = premultipliedLightCameraMatrix * vec4(worldPos, 1.0);
   vec3 shadowMapUV = (lightSpacePos.xyz / lightSpacePos.w) * 0.5 + 0.5;
   if (shadowMapUV.x < 0.0 || shadowMapUV.x > 1.0 || shadowMapUV.y < 0.0 || shadowMapUV.y > 1.0 || shadowMapUV.z < 0.0 || shadowMapUV.z > 1.0) {
     return vec2(1.0, 0.0);
   }
-  #endif
-  float depth = unpackRGBAToDepth(texture2D(shadowMap, shadowMapUV.xy));
-  depth = lightCameraNear + (lightCameraFar - lightCameraNear) * depth;
-  #if defined(IS_POINT_LIGHT)
-  float lightDist = distance(worldPos, lightPos);
-  #else
   float lightDist = lightCameraNear + (lightCameraFar - lightCameraNear) * shadowMapUV.z;
+  #if defined(SHADOW_COMPARE)
+  float lit = texture(shadowMap, shadowMapUV);
+  #else
+  float lit = step(shadowMapUV.z, texture2D(shadowMap, shadowMapUV.xy).r);
   #endif
-  return vec2(float(lightDist - depth > 0.0), lightDist);
+  return vec2(1.0 - lit, lightDist);
+  #endif
 }
 
 float sdPlane(vec3 p, vec3 n, float h) {
@@ -403,7 +400,8 @@ export class GodraysPass extends Pass {
   render(renderer, writeBuffer, readBuffer) {
     const look = this.o.look();
     const luz = this.o.light();
-    const mapa = luz?.shadow?.map;
+    // el shadow map es la DepthTexture del render target de la sombra (three ≥ r186)
+    const mapa = luz?.shadow?.map?.depthTexture ? luz.shadow.map : null;
     // apagado: ni dibuja ni intercambia, el cuadro sigue como lo dejó la escena
     this.needsSwap = false;
     if (!look || !this.o.active() || !mapa) return;
@@ -424,6 +422,8 @@ export class GodraysPass extends Pass {
     const puntual = /** @type {THREE.PointLight} */ (luz).isPointLight === true;
     GodraysPass.define(this.illum, 'IS_POINT_LIGHT', puntual ? '' : null);
     GodraysPass.define(this.illum, 'IS_DIRECTIONAL_LIGHT', puntual ? null : '');
+    const profundidad = /** @type {THREE.DepthTexture} */ (mapa.depthTexture);
+    GodraysPass.define(this.illum, 'SHADOW_COMPARE', profundidad.compareFunction !== null ? '' : null);
 
     // cámara
     u.sceneDepth.value = readBuffer.depthTexture;
@@ -434,7 +434,7 @@ export class GodraysPass extends Pass {
     // luz y su shadow map (las matrices de la cámara de sombra las dejó al día el render de la escena)
     const sc = luz.shadow.camera;
     luz.getWorldPosition(u.lightPos.value);
-    u.shadowMap.value = mapa.texture;
+    u.shadowMap.value = profundidad;
     u.texelSizeY.value = 1 / mapa.height;
     u.lightCameraNear.value = sc.near;
     u.lightCameraFar.value = sc.far;

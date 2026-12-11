@@ -19,9 +19,10 @@ import { cascadeBreaks } from './realism.js';
 const recibeLuz = (m) => !!m && (m.isMeshStandardMaterial || m.isMeshPhongMaterial || m.isMeshLambertMaterial || m.isMeshToonMaterial || (m.isShaderMaterial && m.lights));
 
 /**
- * @param {{ parent: THREE.Object3D, area: number, cascades: number, mapSize: number, camera: THREE.Camera }} o
+ * @param {{ parent: THREE.Object3D, area: number, cascades: number, mapSize: number, camera: THREE.Camera, radius?: number }} o
+ *   `radius`: el radio del filtro PCF de cada cascada, en texeles (el mismo que el sol de siempre).
  */
-export function createCascades({ parent, area, cascades, mapSize, camera }) {
+export function createCascades({ parent, area, cascades, mapSize, camera, radius = 1 }) {
   /** Desde dónde hay algo que sombrear y hasta dónde, para la cámara de ahora (ver update). */
   let desde = 1;
   const csm = new CSM({
@@ -104,6 +105,7 @@ export function createCascades({ parent, area, cascades, mapSize, camera }) {
         l.color.copy(sol.color);
         l.intensity = sol.intensity;
         l.castShadow = sol.castShadow;
+        l.shadow.radius = radius;
         const sc = l.shadow.camera;
         // una cascada nítida necesita un corrimiento chico: del tamaño de su texel
         const texel = (sc.right - sc.left) / l.shadow.mapSize.x;
