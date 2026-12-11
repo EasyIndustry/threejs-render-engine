@@ -19,7 +19,9 @@ import { OutlinePass } from 'three/addons/postprocessing/OutlinePass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
-import { PRESETS, resolvePreset, mergePreset, definePreset } from './presets.js';
+import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
+import { LUTPass } from 'three/addons/postprocessing/LUTPass.js';
+import { PRESETS, TONE_MAPPINGS, resolvePreset, mergePreset, definePreset } from './presets.js';
 import { createEdgePass } from './edges.js';
 import { pathTrace } from './pathtracer.js';
 import { help } from './help.js';
@@ -27,19 +29,28 @@ import { classifyGpu, GPU_KIND_TEXT } from './gpu.js';
 import { QUALITY, CUSTOM_QUALITY, resolveQuality, mergeQuality, qualityName, suggestQuality } from './quality.js';
 import { createAutoScale } from './resolution.js';
 import { ENGINE_MEMBERS } from './members.js';
-import { sinAO, sinContorno } from './flags.js';
+import { sinAO, sinContorno, esCielo } from './flags.js';
+import { AMBIENT_DEFAULTS, mergeAmbient, lutKind } from './realism.js';
+import { createCascades } from './cascades.js';
+import { createLensPass } from './lens.js';
 import { HDRI_DEFAULTS, hdriKind, mergeHdri } from './hdri.js';
 import * as V from './view.js';
 import * as G from './gestures.js';
 import { SCHEMES, KEYS } from './gestures.js';
 import { VIEWS } from './view.js';
 
-export { PRESETS, resolvePreset, mergePreset, definePreset, ENGINE_MEMBERS, QUALITY, CUSTOM_QUALITY, resolveQuality, suggestQuality };
+export { PRESETS, TONE_MAPPINGS, resolvePreset, mergePreset, definePreset, ENGINE_MEMBERS, QUALITY, CUSTOM_QUALITY, resolveQuality, suggestQuality };
 export { EASINGS, VIEWS } from './view.js';
 export { SCHEMES, KEYS } from './gestures.js';
 
 /** @typedef {import('./presets.js').Preset} Preset */
 /** @typedef {'render' | 'clay' | 'wireframe' | 'normals' | 'matcap'} Mode */
+
+/** Cada tone mapping del preset, en three. */
+const TONOS = {
+  aces: THREE.ACESFilmicToneMapping, agx: THREE.AgXToneMapping, neutral: THREE.NeutralToneMapping,
+  linear: THREE.LinearToneMapping, reinhard: THREE.ReinhardToneMapping, cineon: THREE.CineonToneMapping, none: THREE.NoToneMapping,
+};
 
 /** Los modos de vista. 'render' es la escena con sus materiales; los otros pisan el material de todo. */
 export const MODES = /** @type {readonly Mode[]} */ (Object.freeze(['render', 'clay', 'wireframe', 'normals', 'matcap']));
@@ -84,6 +95,7 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   renderer.setPixelRatio(prBase);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  // el tone mapping sale del preset (preset.toneMapping, 'aces' en los de fábrica)
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   if (!esCanvas) container.appendChild(renderer.domElement);
   const [w0, h0] = medida();
@@ -117,6 +129,15 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   /** Cada pedido nuevo invalida a los que todavía están cargando. */
   let hdriPedido = 0;
 
+  // la luz ambiente capturada (motor.ambient): las opciones (null: apagada), el cubo donde se
+  // captura, su versión PMREM (si se pidió como entorno) y si ya hay una captura lista
+  /** @type {import('./realism.js').AmbientOptions | null} */ let ambOpts = null;
+  /** @type {THREE.WebGLCubeRenderTarget | null} */ let ambCubo = null;
+  /** @type {THREE.CubeCamera | null} */ let ambCamara = null;
+  /** @type {THREE.WebGLRenderTarget | null} */ let ambEntorno = null;
+  let ambListo = false, ambPedido = 0, ambReloj = 0;
+  /** @type {Promise<any> | null} */ let ambCaptura = null;
+
   /** Lo de la app, si no quiere colgarlo directo de la escena. */
   const content = new THREE.Group();
   content.name = 'content';
@@ -132,6 +153,12 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   const sun = new THREE.DirectionalLight();
   sun.shadow.bias = -0.0004;
   estudio.add(hemi, sun, sun.target);
+  /** La sombra del sol en cascadas (quality({ cascades })): con ellas, el sol de arriba no se dibuja. @type {ReturnType<typeof createCascades> | null} */
+  let cascadas = null;
+  /** La luz ambiente capturada de la escena (motor.ambient): reemplaza o se suma a la hemisférica. */
+  const sonda = new THREE.LightProbe();
+  sonda.intensity = 0;
+  estudio.add(sonda);
   /** @type {THREE.Mesh | null} */ let floor = null;
   /** @type {THREE.GridHelper | null} */ let grid = null;
 
@@ -168,6 +195,12 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   composer.addPass(aoPass);
   const edgePass = createEdgePass(renderer, scene, camera);
   composer.addPass(edgePass);
+  // profundidad de campo (preset.effects.dof): sobre la escena en lineal, antes del bloom y de los
+  // contornos (la selección no se desenfoca). Vuelve a dibujar la profundidad: sin los espejos.
+  const dofPass = new BokehPass(scene, camera, { focus: area, aperture: 0, maxblur: 0.01 });
+  dofPass.enabled = false;
+  escondiendo(dofPass, sinContorno);
+  composer.addPass(dofPass);
   // bloom: lo que pasa de `threshold` (en lineal: un emisivo con intensidad > 1, un reflejo del
   // sol) se derrama alrededor. Antes de los contornos, para que la selección no brille.
   const bloomPass = new UnrealBloomPass(new THREE.Vector2(w0, h0), 0.8, 0.4, 0.9);
@@ -197,6 +230,12 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   /** Un contorno angosto por objeto: marca las costuras entre piezas que se tocan. @type {OutlinePass[]} */
   const detalles = [];
   composer.addPass(new OutputPass());
+  // después del tone mapping, sobre la imagen como se ve: la gradación (LUT) y la lente (viñeta, grano)
+  const lutPass = new LUTPass({ intensity: 1 });
+  lutPass.enabled = false;
+  composer.addPass(lutPass);
+  const lensPass = createLensPass();
+  composer.addPass(lensPass);
 
   // ---------- preset ----------
   /** @type {Preset} */ let P = resolvePreset(preset);
@@ -229,14 +268,16 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
     scene.backgroundIntensity = fondoHdri ? hdriOpts.intensity : 1;
     scene.fog = !fondoHdri && vis.fog && P.fog ? new THREE.Fog(P.sky && vis.sky ? P.sky.bottom : bg, P.fog.near * area, P.fog.far * area) : null;
     sun.castShadow = P.sun.shadows && vis.shadows && Q.shadows;
+    aplicarCascadas();
     if (grid) grid.visible = vis.grid;
     if (floor) floor.visible = vis.floor && (modo === 'render' || modo === 'clay');
   }
 
   /** Con HDRI, el HDRI ilumina y se refleja; sin él, el entorno de estudio con la intensidad del preset. */
   function aplicarEntorno() {
-    scene.environment = hdriTex && hdriPmrem ? hdriPmrem.texture : entornoBase;
-    scene.environmentIntensity = hdriTex ? hdriOpts.intensity : P.environment.intensity;
+    const capturado = !hdriTex && ambOpts?.environment && ambEntorno ? ambEntorno : null;
+    scene.environment = hdriTex && hdriPmrem ? hdriPmrem.texture : capturado ? capturado.texture : entornoBase;
+    scene.environmentIntensity = hdriTex ? hdriOpts.intensity : capturado && ambOpts ? ambOpts.environmentIntensity : P.environment.intensity;
     const rot = THREE.MathUtils.degToRad(hdriTex ? hdriOpts.rotation : 0);
     scene.environmentRotation.set(0, rot, 0);
     scene.backgroundRotation.set(0, rot, 0);
@@ -245,8 +286,10 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   function aplicarPreset() {
     aplicarEntorno();
     renderer.toneMappingExposure = P.exposure;
+    renderer.toneMapping = TONOS[P.toneMapping];
 
-    hemi.color.set(P.hemisphere.sky); hemi.groundColor.set(P.hemisphere.ground); hemi.intensity = P.hemisphere.intensity;
+    hemi.color.set(P.hemisphere.sky); hemi.groundColor.set(P.hemisphere.ground);
+    aplicarAmbiente();
     sun.color.set(P.sun.color); sun.intensity = P.sun.intensity;
     const d = new THREE.Vector3(...P.sun.direction).normalize();
     sun.position.copy(d.multiplyScalar(area * 1.1));
@@ -280,8 +323,181 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
     aplicarBordes(P.edges);
     aplicarBloom(P.bloom);
     aplicarAO(P.ao);
+    // un LUT que no carga no rompe el resto del preset: queda sin LUT y avisa
+    aplicarEfectos(P.effects)?.catch((err) => console.error(err));
     aplicarModo();
   }
+
+  // ---------- luz ambiente capturada ----------
+  /** La hemisférica del preset, menos lo que reemplaza la luz capturada. */
+  function aplicarAmbiente() {
+    const capturada = !!ambOpts && ambListo;
+    hemi.intensity = P.hemisphere.intensity * (capturada && ambOpts ? ambOpts.hemisphere : 1);
+    sonda.intensity = capturada && ambOpts ? ambOpts.intensity : 0;
+  }
+  function estadoAmbiente() {
+    return { active: !!ambOpts, ready: ambListo, ...(ambOpts ?? AMBIENT_DEFAULTS) };
+  }
+  function soltarAmbiente() {
+    ++ambPedido;
+    ambOpts = null; ambListo = false; ambCaptura = null;
+    ambCubo?.dispose(); ambEntorno?.dispose();
+    ambCubo = null; ambCamara = null; ambEntorno = null;
+  }
+  /**
+   * Captura el entorno en un cubo desde `position` (con solo el cielo, o con todo lo que se ve) y
+   * lo pasa a la sonda de luz (armónicos esféricos) y, si se pidió, al entorno PMREM.
+   */
+  async function capturarAmbiente() {
+    const o = /** @type {import('./realism.js').AmbientOptions} */ (ambOpts);
+    const pedido = ++ambPedido;
+    if (!ambCubo || ambCubo.width !== o.size) {
+      ambCubo?.dispose();
+      ambCubo = new THREE.WebGLCubeRenderTarget(o.size, { type: THREE.HalfFloatType });
+      ambCamara = new THREE.CubeCamera(area / 250, area * 32, ambCubo);
+    }
+    const cam = /** @type {THREE.CubeCamera} */ (ambCamara);
+    cam.position.set(...(o.position ?? [0, area * 0.1, 0]));
+    cam.updateMatrixWorld();
+    // lo que no entra se esconde mientras se captura: la grilla siempre; con 'sky', todo lo que
+    // no es fondo ni cielo. La propia sonda no ilumina su captura (si no, se realimenta).
+    const cielo = new Set();
+    if (o.source === 'sky') scene.traverse((x) => { if (esCielo(/** @type {any} */ (x))) x.traverse((h) => { cielo.add(h); }); });
+    /** @type {THREE.Object3D[]} */ const escondidos = [];
+    scene.traverse((x) => {
+      const dibuja = /** @type {any} */ (x).isMesh || /** @type {any} */ (x).isLine || /** @type {any} */ (x).isPoints || /** @type {any} */ (x).isSprite;
+      if (!x.visible || !dibuja) return;
+      if (x === grid || (o.source === 'sky' && !cielo.has(x))) { x.visible = false; escondidos.push(x); }
+    });
+    const intensidadSonda = sonda.intensity;
+    sonda.intensity = 0;
+    try { cam.update(renderer, scene); } finally {
+      for (const x of escondidos) x.visible = true;
+      sonda.intensity = intensidadSonda;
+    }
+    let LightProbeGenerator;
+    try { ({ LightProbeGenerator } = await import('three/addons/lights/LightProbeGenerator.js')); } catch (e) {
+      throw new Error(`no se pudo cargar LightProbeGenerator (¿"three/addons/" está en el importmap?): ${String(/** @type {Error} */ (e).message ?? e)}`);
+    }
+    const leida = await LightProbeGenerator.fromCubeRenderTarget(renderer, ambCubo);
+    if (pedido !== ambPedido || !ambOpts) return estadoAmbiente();   // la apagaron o llegó otra captura
+    sonda.sh.copy(leida.sh);
+    if (ambOpts.environment) {
+      const env = pmrem.fromCubemap(/** @type {THREE.WebGLCubeRenderTarget} */ (ambCubo).texture);
+      ambEntorno?.dispose();
+      ambEntorno = env;
+    } else { ambEntorno?.dispose(); ambEntorno = null; }
+    ambListo = true;
+    aplicarAmbiente();
+    aplicarEntorno();
+    return estadoAmbiente();
+  }
+
+  // ---------- sombras en cascada ----------
+  /** Prende, apaga o rehace las cascadas según la calidad y si hay sombras. */
+  function aplicarCascadas() {
+    const quiere = Q.cascades > 0 && P.sun.shadows && vis.shadows && Q.shadows;
+    if (cascadas && (!quiere || cascadas.csm.cascades !== Q.cascades)) { cascadas.dispose(); cascadas = null; }
+    if (quiere && !cascadas) cascadas = createCascades({ parent: estudio, area, cascades: Q.cascades, mapSize: Q.shadowMapSize, camera: activa });
+    if (cascadas) cascadas.setMapSize(Q.shadowMapSize);
+    // con cascadas, ellas son el sol (una luz por cascada); el sol de siempre queda para el render final
+    sun.visible = !cascadas;
+    // las sombras se dibujan una vez por cuadro, no una vez por pasada (los contornos, el AO y la
+    // profundidad de campo vuelven a dibujar la escena): con 3 o 4 mapas, eso pesa
+    renderer.shadowMap.autoUpdate = !cascadas;
+  }
+
+  const _sol = new THREE.Vector3();
+  /** Lo que se ajusta justo antes de dibujar: las cascadas siguen a la cámara y al sol; el foco, a lo enfocado. */
+  function prepararCuadro() {
+    // en ortográfica la cámara está más atrás que la distancia que da la escala
+    const distancia = activa.position.distanceTo(objetivo);
+    if (cascadas) {
+      cascadas.patch(scene, [pisadores.clay]);
+      const desde = Math.max(activa.near, distancia - area * 2);
+      cascadas.update(activa, {
+        direction: _sol.set(...P.sun.direction).normalize(), color: sun.color, intensity: sun.intensity,
+        castShadow: true, start: desde, far: Math.min(activa.far, distancia + area * 2),
+      });
+      renderer.shadowMap.needsUpdate = true;
+    }
+    if (dofPass.enabled) {
+      const f = P.effects.focus;
+      const extra = activa === orto ? distancia - distanciaOrto : 0;
+      const d = Math.max(activa.near, f === 'target' ? distancia : typeof f === 'number' ? f + extra : activa.position.distanceTo(_sol.set(...f)));
+      dofPass.uniforms.focus.value = d;
+      // la apertura es relativa a la distancia de foco: el mismo preset sirve en cm o en m
+      dofPass.uniforms.aperture.value = P.effects.aperture / d;
+      dofPass.uniforms.maxblur.value = P.effects.maxBlur;
+    }
+  }
+
+  // ---------- efectos de cámara: LUT, viñeta, grano, profundidad de campo ----------
+  /** El LUT puesto (Data3DTexture), de dónde vino, y si lo cargó el motor (y lo suelta él). */
+  /** @type {THREE.Data3DTexture | null} */ let lutTex = null;
+  /** @type {string | null} */ let lutFuente = null;
+  let lutPropio = false, lutPedido = 0;
+  /** @param {string} url @returns {Promise<THREE.Data3DTexture>} */
+  async function cargarLut(url) {
+    const kind = lutKind(url);
+    try {
+      const r = kind === 'cube'
+        ? await new (await import('three/addons/loaders/LUTCubeLoader.js')).LUTCubeLoader().loadAsync(url)
+        : await new (await import('three/addons/loaders/LUT3dlLoader.js')).LUT3dlLoader().loadAsync(url);
+      return r.texture3D;
+    } catch (e) {
+      throw new Error(`no se pudo cargar el LUT ${url}: ${String(/** @type {Error} */ (e).message ?? e)}`);
+    }
+  }
+  /** @param {THREE.Data3DTexture | null} tex @param {string | null} fuente @param {boolean} propio */
+  function ponerLut(tex, fuente, propio) {
+    if (lutPropio && lutTex !== tex) lutTex?.dispose();
+    lutTex = tex; lutFuente = fuente; lutPropio = propio;
+    lutPass.lut = tex;
+  }
+  /** La URL que se está cargando, y su Promise. @type {string | null} */ let lutCargando = null;
+  /** @type {Promise<void> | null} */ let lutPromesa = null;
+  /** Un LUT que pasó la app como textura (motor.effects({ lut: textura })): queda hasta otro LUT o setPreset. @type {THREE.Data3DTexture | null} */
+  let lutExterno = null;
+  /**
+   * Aplica los efectos; si hay que cargar el LUT, devuelve la Promise de la carga.
+   * @param {Partial<Preset['effects']>} e @returns {Promise<void> | null}
+   */
+  function aplicarEfectos(e) {
+    lensPass.set(e);
+    if (e.lutIntensity !== undefined) lutPass.intensity = e.lutIntensity;
+    if (e.dof !== undefined) dofPass.enabled = e.dof;
+    /** @type {Promise<void> | null} */ let carga = null;
+    if (e.lut !== undefined) {
+      const quiere = e.lut ?? lutExterno;
+      if (quiere === null) {
+        if (lutTex || lutCargando) { ++lutPedido; lutCargando = null; ponerLut(null, null, false); }
+      } else if (typeof quiere !== 'string') {
+        if (lutTex !== quiere) { ++lutPedido; lutCargando = null; ponerLut(quiere, null, false); }
+      } else if (quiere === lutCargando) {
+        carga = lutPromesa;
+      } else if (!(quiere === lutFuente && lutTex)) {
+        const pedido = ++lutPedido;
+        lutCargando = quiere;
+        carga = lutPromesa = cargarLut(quiere).then((tex) => {
+          if (pedido !== lutPedido) { tex.dispose(); return; }   // llegó otro pedido mientras tanto
+          lutCargando = null;
+          ponerLut(tex, quiere, true);
+          lutPass.enabled = lutPass.intensity > 0;
+        }, (err) => {
+          // queda el LUT que había: si no, cada tweak() volvería a pedir el archivo que no está
+          if (pedido === lutPedido) { lutCargando = null; P.effects.lut = lutFuente; }
+          throw err;
+        });
+      }
+    }
+    lutPass.enabled = !!lutTex && lutPass.intensity > 0;
+    return carga;
+  }
+  function estadoEfectos() {
+    return { ...structuredClone(P.effects), lut: P.effects.lut ?? (lutExterno ? 'texture' : null), lutReady: !!lutTex };
+  }
+
 
   // ---------- HDRI ----------
   function estadoHdri() {
@@ -438,6 +654,12 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
     pasoVista(dt);
     ajustarNiebla();
     for (const fn of alCuadro) fn(dt);
+    if (ambOpts?.every && !ambCaptura && (ambReloj += dt) >= ambOpts.every) {
+      ambReloj = 0;
+      ambCaptura = capturarAmbiente().catch((err) => console.error(err)).finally(() => { ambCaptura = null; });
+    }
+    lensPass.tick(dt, camera.aspect);
+    prepararCuadro();
     conModo(() => composer.render());
     if (overlay.children.length) {
       renderer.autoClear = false;
@@ -504,6 +726,9 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
     aoPass.camera = c;
     for (const m of [aoPass.gtaoMaterial, aoPass.depthRenderMaterial]) { m.defines.PERSPECTIVE_CAMERA = c === camera ? 1 : 0; m.needsUpdate = true; }
     edgePass.camera = c;
+    dofPass.camera = c;
+    dofPass.materialBokeh.defines.PERSPECTIVE_CAMERA = c === camera ? 1 : 0;
+    dofPass.materialBokeh.needsUpdate = true;
     for (const o of [seleccion, ...detalles]) contornoPara(o);
   }
   /** @param {OutlinePass} o */
@@ -1095,6 +1320,7 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
     }
     if (sun.shadow.mapSize.x !== Q.shadowMapSize) { sun.shadow.mapSize.set(Q.shadowMapSize, Q.shadowMapSize); sun.shadow.map?.dispose(); sun.shadow.map = null; }
     sun.castShadow = P.sun.shadows && vis.shadows && Q.shadows;
+    aplicarCascadas();
     aoPass.enabled = Q.ao;
     aoPass.updateGtaoMaterial({ samples: Q.aoSamples });
     bloomPass.enabled = Q.bloom;
@@ -1121,7 +1347,7 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
      * Cambia cómo se ve: un nombre de PRESETS, un objeto completo, o `{ extends, … }`.
      * @param {string | Record<string, any>} p
      */
-    setPreset(p) { P = resolvePreset(p); aplicarPreset(); return motor; },
+    setPreset(p) { P = resolvePreset(p); lutExterno = null; aplicarPreset(); return motor; },
     /** Pisa algunos valores del preset actual: `motor.tweak({ sun: { intensity: 3 } })`. @param {Record<string, any>} over */
     tweak(over) { P = mergePreset(P, over); aplicarPreset(); return motor; },
 
@@ -1237,6 +1463,59 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
     },
 
     /**
+     * La luz ambiente tomada de la escena: captura el entorno en un cubo desde un punto (con solo
+     * el cielo o con todo lo que se ve), lo vuelve una sonda de luz que reemplaza (o se suma a) la
+     * hemisférica del preset y, si se pide, el entorno que se refleja. Para que un cielo propio de
+     * la app (un domo con ShaderMaterial, el Sky de three: marcado con `userData.sky`) ilumine con
+     * su color de verdad.
+     *
+     *   await motor.ambient({ source: 'sky' });              // captura ahora
+     *   motor.ambient({ every: 2 });                         // y cada 2 s (el cielo cambia)
+     *   motor.ambient({ hemisphere: 0.3, environment: true });
+     *   await motor.ambient({});                             // volver a capturar ya
+     *   motor.ambient(null);                                 // volver a la hemisférica del preset
+     *
+     * Opciones (ver realism.js): `source` ('sky' | 'scene'), `position` ([x, y, z]; por defecto el
+     * centro de la zona), `intensity`, `hemisphere` (0: la reemplaza; 1: se suman), `environment`,
+     * `environmentIntensity`, `every` (segundos; 0: solo a mano) y `size`. Cada llamada con
+     * opciones captura de nuevo y devuelve una Promise del estado; sin argumentos, cómo está.
+     * @param {Partial<import('./realism.js').AmbientOptions> | null} [o]
+     */
+    ambient(o) {
+      if (o === undefined) return estadoAmbiente();
+      if (o === null) { soltarAmbiente(); aplicarAmbiente(); aplicarEntorno(); return Promise.resolve(estadoAmbiente()); }
+      const nuevas = mergeAmbient(ambOpts ?? { ...AMBIENT_DEFAULTS }, o);
+      ambOpts = nuevas;
+      ambReloj = 0;
+      if (!nuevas.environment && ambEntorno) { ambEntorno.dispose(); ambEntorno = null; aplicarEntorno(); }
+      aplicarAmbiente();
+      return capturarAmbiente();
+    },
+
+    /**
+     * Los efectos de cámara (preset.effects), todos apagados de fábrica: `vignette` y `grain` (de 0
+     * a 1), `lut` (la URL de un .cube / .3dl, una Data3DTexture de la app, o null) con
+     * `lutIntensity`, y la profundidad de campo: `dof`, `focus` ('target', una distancia o un punto
+     * [x, y, z]), `aperture` y `maxBlur`. Con un LUT nuevo por URL devuelve una Promise del estado
+     * (se rechaza si no carga); si no, el estado. Sin argumentos, cómo está.
+     * @param {Partial<Omit<Preset['effects'], 'lut'>> & { lut?: string | THREE.Data3DTexture | null }} [e]
+     */
+    effects(e) {
+      if (e) {
+        const { lut, ...resto } = e;
+        const textura = lut && typeof lut === 'object' ? lut : null;
+        if (textura && !(/** @type {any} */ (textura).isData3DTexture)) throw new TypeError('effects.lut: va la URL de un .cube / .3dl, una THREE.Data3DTexture o null');
+        /** @type {Record<string, any>} */
+        const over = lut === undefined ? resto : { ...resto, lut: textura ? null : lut };
+        P = mergePreset(P, { effects: over });
+        if (lut !== undefined) lutExterno = textura;
+        const carga = aplicarEfectos(over);
+        if (carga) return carga.then(() => estadoEfectos());
+      }
+      return estadoEfectos();
+    },
+
+    /**
      * La calidad, como en un juego: 'baja' | 'media' | 'alta' (ver QUALITY), o ajustes sueltos
      * ({ antialias, shadows, shadowMapSize, ao, aoSamples, bloom, renderSamples, textures }) que
      * pisan la actual y la vuelven 'personalizada'. Sin argumentos, devuelve { name, …ajustes }:
@@ -1277,6 +1556,7 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
         composer.setSize(W, H);
         camera.aspect = W / H; camera.updateProjectionMatrix();
         if (activa === orto) ajustarOrto(distanciaOrto);
+        prepararCuadro();
         conModo(() => composer.render());
         return renderer.domElement.toDataURL(type, quality);
       } finally {
@@ -1291,7 +1571,20 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
      * three-gpu-pathtracer la primera vez. `onProgress(fracción, muestras)`; `signal` lo corta.
      * @param {import('./pathtracer.js').RenderOptions} [opts]
      */
-    render(opts) { return pathTrace({ scene, camera: activa, renderer, preset: () => P, samples: Q.renderSamples, hdri: () => (hdriTex ? { texture: hdriTex, intensity: hdriOpts.intensity } : null) }, opts); },
+    render(opts) {
+      return pathTrace({
+        scene, camera: activa, renderer, preset: () => P, samples: Q.renderSamples,
+        hdri: () => (hdriTex ? { texture: hdriTex, intensity: hdriOpts.intensity } : null),
+        // el path tracer toma las luces como están: con cascadas, el sol de una sola luz en vez de una por cascada
+        prepare: () => {
+          if (!cascadas) return () => {};
+          const luces = cascadas.lights;
+          for (const l of luces) l.visible = false;
+          sun.visible = true;
+          return () => { for (const l of luces) l.visible = true; sun.visible = !cascadas; };
+        },
+      }, opts);
+    },
 
     /**
      * En qué placa se está dibujando: { name, vendor, kind, buffer, pixelRatio, maxMSAA, antialias }.
@@ -1371,6 +1664,9 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
       composer.passes.forEach((p) => p.dispose?.());
       Object.values(pisadores).forEach((m) => m.dispose());
       soltarHdri();
+      soltarAmbiente();
+      cascadas?.dispose(); cascadas = null;
+      ponerLut(null, null, false);
       pmrem.dispose();
       renderer.dispose();
       if (!esCanvas) renderer.domElement.remove();

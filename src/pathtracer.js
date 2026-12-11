@@ -71,7 +71,9 @@ function porGrupo(o) {
 }
 
 /**
- * @param {{ scene: THREE.Scene, camera: THREE.PerspectiveCamera, renderer: THREE.WebGLRenderer, preset: () => Preset, samples?: number, hdri?: () => { texture: THREE.Texture, intensity: number } | null }} ctx
+ * @param {{ scene: THREE.Scene, camera: THREE.PerspectiveCamera, renderer: THREE.WebGLRenderer, preset: () => Preset, samples?: number, hdri?: () => { texture: THREE.Texture, intensity: number } | null, prepare?: () => () => void }} ctx
+ *   `prepare`: arregla la escena para el path tracer mientras se arma (las luces de las cascadas
+ *   por el sol de una sola luz) y devuelve cómo dejarla como estaba.
  * @param {RenderOptions} [opts]
  * @returns {Promise<Blob>}
  */
@@ -145,6 +147,7 @@ export async function pathTrace(ctx, opts = {}) {
   scene.environment = hdri ? hdri.texture : cielo;
   scene.environmentIntensity = hdri ? hdri.intensity : p.render.environmentIntensity;
   scene.fog = null;
+  const deshacer = ctx.prepare?.();
   try {
     // síncrono: setSceneAsync pide un worker de BVH aparte, y para un render a pedido no vale la pena
     tracer.setScene(scene, camera);
@@ -156,6 +159,7 @@ export async function pathTrace(ctx, opts = {}) {
     scene.environment = antes.environment;
     scene.environmentIntensity = antes.intensity;
     scene.fog = antes.fog;
+    deshacer?.();
   }
 
   try {
