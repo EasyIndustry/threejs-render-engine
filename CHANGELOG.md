@@ -1,5 +1,9 @@
 # Cambios
 
+## 0.10.0-rc.2 (pre-release)
+
+- Arreglo: al apagar las sombras en cascada, si otro parche (p. ej. una GI) se encadenó arriba en los materiales, ya no se le pisa: el de las cascadas queda inerte en la cadena.
+
 ## 0.10.0-rc.1 (pre-release)
 
 Realismo, etapa 2: luz que rebota (iluminación global horneada) y three nuevo.

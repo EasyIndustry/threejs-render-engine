@@ -48,7 +48,7 @@ export function createCascades({ parent, area, cascades, mapSize, camera, radius
   THREE.ShaderChunk.lights_fragment_begin = csmChunkWithProbeGrid(THREE.ShaderChunk.lights_fragment_begin, TROZOS.lights_fragment_begin);
 
   /** Lo que había en cada material antes de parchearlo, para dejarlo como estaba. */
-  /** @type {Map<THREE.Material, { obc: any, key: any, alSoltar: () => void }>} */
+  /** @type {Map<THREE.Material, { obc: any, key: any, alSoltar: () => void, cadena: any, vivo: { v: boolean } }>} */
   const parchados = new Map();
 
   /** @param {THREE.Material} mat */
@@ -63,12 +63,16 @@ export function createCascades({ parent, area, cascades, mapSize, camera, radius
     const claveFija = key ? null : String(propio);
     csm.setupMaterial(mat);
     const delCsm = m.onBeforeCompile;
-    m.onBeforeCompile = function (/** @type {any} */ shader, /** @type {any} */ r) { propio.call(this, shader, r); delCsm.call(this, shader, r); };
-    m.customProgramCacheKey = function () { return `${claveFija ?? key.call(this)}|csm`; };
+    // `vivo` en falso deja el parche inerte: si otro (p. ej. una GI) encadenó el suyo arriba
+    // después, al soltar las cascadas no se le pisa; este queda en la cadena sin hacer nada
+    const vivo = { v: true };
+    const cadena = function (/** @type {any} */ shader, /** @type {any} */ r) { propio.call(this, shader, r); if (vivo.v) delCsm.call(this, shader, r); };
+    m.onBeforeCompile = cadena;
+    m.customProgramCacheKey = function () { const base = claveFija ?? key.call(this); return vivo.v ? `${base}|csm` : base; };
     mat.needsUpdate = true;
     const alSoltar = () => despegar(mat);
     mat.addEventListener('dispose', alSoltar);
-    parchados.set(mat, { obc, key, alSoltar });
+    parchados.set(mat, { obc, key, alSoltar, cadena, vivo });
   }
 
   /** @param {THREE.Material} mat */
@@ -77,8 +81,11 @@ export function createCascades({ parent, area, cascades, mapSize, camera, radius
     if (!p) return;
     const m = /** @type {any} */ (mat);
     delete m.defines.USE_CSM; delete m.defines.CSM_CASCADES; delete m.defines.CSM_FADE;
-    if (p.obc) m.onBeforeCompile = p.obc; else delete m.onBeforeCompile;
-    if (p.key) m.customProgramCacheKey = p.key; else delete m.customProgramCacheKey;
+    p.vivo.v = false;
+    if (m.onBeforeCompile === p.cadena) {
+      if (p.obc) m.onBeforeCompile = p.obc; else delete m.onBeforeCompile;
+      if (p.key) m.customProgramCacheKey = p.key; else delete m.customProgramCacheKey;
+    }
     mat.removeEventListener('dispose', p.alSoltar);
     csm.shaders.delete(mat);
     parchados.delete(mat);
