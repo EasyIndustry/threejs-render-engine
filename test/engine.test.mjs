@@ -11,6 +11,7 @@ import { createAutoScale } from '../src/resolution.js';
 import { QUALITY, CUSTOM_QUALITY, resolveQuality, mergeQuality, qualityName, suggestQuality } from '../src/quality.js';
 import { sinAristas, sinAO, sinRender, sinContorno } from '../src/flags.js';
 import { HDRI_DEFAULTS, hdriKind, mergeHdri } from '../src/hdri.js';
+import { GODRAYS_DEFAULTS, GODRAYS_BLUR_DEFAULTS, GODRAYS_QUALITY_KEYS, mergeGodrays, blurParams, splitGodrays, godraysStatus } from '../src/godrays.js';
 
 /** n cuadros de `ms` cada uno; devuelve la última escala que cambió (o null). */
 const cuadros = (a, n, ms) => { let c = null; for (let i = 0; i < n; i++) { const r = a.sample(ms); if (r !== null) c = r; } return c; };
@@ -182,7 +183,7 @@ test('espejos y materiales de shader: fuera de las pasadas auxiliares y del rend
 });
 
 test('lo puro no importa three ni el DOM', async () => {
-  for (const f of ['presets.js', 'help.js', 'members.js', 'gpu.js', 'resolution.js', 'quality.js', 'flags.js', 'view.js', 'gestures.js']) {
+  for (const f of ['presets.js', 'help.js', 'members.js', 'gpu.js', 'resolution.js', 'quality.js', 'flags.js', 'view.js', 'gestures.js', 'godrays.js', 'gi.js']) {
     const s = await fuente(f);
     assert.doesNotMatch(s, /^import .* from 'three/m, f);
     assert.doesNotMatch(s, /\b(document|window)\./, f);
@@ -245,4 +246,72 @@ test('los HDRI de examples/hdri son Radiance y están en la lista del README de 
     assert.equal(bytes.subarray(0, 10).toString('latin1'), '#?RADIANCE', f);
     assert.match(listado, new RegExp(f), `${f} no está en examples/hdri/README.md`);
   }
+});
+
+test('godrays: apagado en los presets de fábrica; prenderlo toma los valores por defecto', () => {
+  for (const p of Object.values(PRESETS)) assert.equal(p.godrays, null);
+  const p = mergePreset(PRESETS.studio, { godrays: { density: 3 } });
+  assert.deepEqual(p.godrays, { ...GODRAYS_DEFAULTS, density: 3 });
+  assert.equal(mergePreset(p, { godrays: { color: '#ffb070' } }).godrays.density, 3, 'pisa sobre lo que había');
+  assert.equal(mergePreset(p, { godrays: null }).godrays, null);
+  assert.equal(PRESETS.studio.godrays, null, 'no toca el preset base');
+  assert.throws(() => mergePreset(PRESETS.studio, { godrays: { densidad: 1 } }), /opción de godrays desconocida: densidad/);
+  const cliente = resolvePreset({ extends: 'dark', godrays: { maxDensity: 0.3 } });
+  assert.equal(cliente.godrays.maxDensity, 0.3);
+});
+
+test('mergeGodrays: valida rangos y tipos, y no toca la base', () => {
+  const base = { ...GODRAYS_DEFAULTS };
+  assert.deepEqual(mergeGodrays(base), base);
+  assert.equal(mergeGodrays(base, { color: 0xff8800 }).color, 0xff8800);
+  assert.equal(mergeGodrays(base, { density: undefined }).density, base.density);
+  assert.deepEqual(mergeGodrays(base, { blur: { variance: 0.2 } }).blur, { variance: 0.2 });
+  assert.throws(() => mergeGodrays(base, { maxDensity: 1.5 }), /de 0 a 1/);
+  assert.throws(() => mergeGodrays(base, { density: -1 }), /density/);
+  assert.throws(() => mergeGodrays(base, { edgeRadius: 3 }), /edgeRadius/);
+  assert.throws(() => mergeGodrays(base, { edgeStrength: 0 }), /mayor que 0/);
+  assert.throws(() => mergeGodrays(base, { blur: { kernelSize: 9 } }), /blur/);
+  assert.throws(() => mergeGodrays(base, { blur: { radio: 2 } }), /blur/);
+  assert.throws(() => mergeGodrays(base, { color: '' }), /color/);
+  assert.throws(() => mergeGodrays(base, [1]), /objeto/);
+  assert.equal(base.density, GODRAYS_DEFAULTS.density);
+});
+
+test('blurParams: sin blur null; true o parcial se completan', () => {
+  assert.equal(blurParams(false), null);
+  assert.deepEqual(blurParams(true), GODRAYS_BLUR_DEFAULTS);
+  assert.deepEqual(blurParams({ kernelSize: 3 }), { ...GODRAYS_BLUR_DEFAULTS, kernelSize: 3 });
+});
+
+test('splitGodrays: el look va al preset, pasos y resolución a la calidad, la luz aparte', () => {
+  const s = splitGodrays({ enabled: true, density: 2, raymarchSteps: 30, resolution: 0.25, light: null });
+  assert.equal(s.enabled, true);
+  assert.deepEqual(s.look, { density: 2 });
+  assert.deepEqual(s.quality, { godraysSteps: 30, godraysResolution: 0.25 });
+  assert.equal(s.hasLight, true);
+  assert.equal(s.light, null);
+  assert.equal(splitGodrays({ density: 1 }).hasLight, false);
+  assert.throws(() => splitGodrays({ enabled: 'si' }), /enabled/);
+  assert.throws(() => splitGodrays({ pasos: 3 }), /desconocida: pasos/);
+  assert.deepEqual(Object.values(GODRAYS_QUALITY_KEYS).sort(), ['godrays', 'godraysResolution', 'godraysSteps']);
+});
+
+test('godraysStatus: hacen falta preset, calidad, modo render y sombra, y dice qué falta', () => {
+  const look = { ...GODRAYS_DEFAULTS };
+  assert.deepEqual(godraysStatus({ look, quality: true, mode: 'render', shadows: true }), { enabled: true, active: true, reason: null });
+  assert.equal(godraysStatus({ look: null, quality: true, mode: 'render', shadows: true }).reason, 'preset');
+  assert.equal(godraysStatus({ look, quality: false, mode: 'render', shadows: true }).reason, 'quality');
+  const clay = godraysStatus({ look, quality: true, mode: 'clay', shadows: true });
+  assert.deepEqual([clay.enabled, clay.active, clay.reason], [true, false, 'mode']);
+  assert.equal(godraysStatus({ look, quality: true, mode: 'render', shadows: false }).reason, 'shadows');
+});
+
+test('calidad: los rayos son de la calidad (baja no los permite) y se validan', () => {
+  assert.equal(QUALITY.baja.godrays, false);
+  assert.ok(QUALITY.media.godrays && QUALITY.alta.godrays);
+  assert.ok(QUALITY.media.godraysSteps < QUALITY.alta.godraysSteps);
+  assert.equal(qualityName(mergeQuality(QUALITY.media, { godraysSteps: 50 })), CUSTOM_QUALITY);
+  assert.throws(() => mergeQuality(QUALITY.media, { godraysSteps: 2 }), /godraysSteps/);
+  assert.throws(() => mergeQuality(QUALITY.media, { godraysResolution: 2 }), /godraysResolution/);
+  assert.throws(() => mergeQuality(QUALITY.media, { godrays: 1 }), /godrays: va true o false/);
 });

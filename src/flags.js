@@ -3,6 +3,9 @@
 //   userData.noEdge     no sale en el contorno fino (piso, grilla, cotas, guías)
 //   userData.noAO       no entra en la oclusión ambiental
 //   userData.noRender   no sale en el render final (path tracing)
+//   userData.noGI       no entra en la iluminación global horneada (motor.gi): las sondas no lo ven
+//   userData.sky        es parte del cielo: entra en la luz ambiente capturada con
+//                       motor.ambient({ source: 'sky' }) (el `Sky` de three cuenta solo)
 //
 // Un espejo (`Reflector` de three, `isReflector`) dibuja la escena reflejada en su
 // onBeforeRender, o sea en CADA render que lo incluye: en las pasadas auxiliares (aristas, AO,
@@ -26,6 +29,17 @@ export const sinContorno = (o) => !!o.isReflector;
 
 /** Fuera de la oclusión ambiental. @param {Objeto} o */
 export const sinAO = (o) => !!(o.userData.noAO || o.isReflector);
+
+/** ¿Es parte del cielo (entra en la captura de ambient con source 'sky')? @param {Objeto & { isSky?: boolean }} o */
+export const esCielo = (o) => !!(o.userData.sky || o.isSky);
+
+/**
+ * Fuera de lo que capturan las sondas de la iluminación global (motor.gi): lo marcado noGI o noRender
+ * (guías, cotas), lo que no es superficie y los espejos (cada uno volvería a dibujar la escena en
+ * cada cara de cada sonda). Lo de shader propio sí entra: un domo de cielo es la luz del cielo.
+ * @param {Objeto} o
+ */
+export const sinGI = (o) => !!(o.userData.noGI || o.userData.noRender || o.isReflector || o.isLine || o.isPoints || o.isSprite);
 
 /** Fuera del render final: lo marcado, lo que no es superficie y lo de shader propio. @param {Objeto} o */
 export function sinRender(o) {

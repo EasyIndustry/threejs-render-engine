@@ -19,7 +19,9 @@ import { OutlinePass } from 'three/addons/postprocessing/OutlinePass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
-import { PRESETS, resolvePreset, mergePreset, definePreset } from './presets.js';
+import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
+import { LUTPass } from 'three/addons/postprocessing/LUTPass.js';
+import { PRESETS, TONE_MAPPINGS, resolvePreset, mergePreset, definePreset } from './presets.js';
 import { createEdgePass } from './edges.js';
 import { pathTrace } from './pathtracer.js';
 import { help } from './help.js';
@@ -27,19 +29,38 @@ import { classifyGpu, GPU_KIND_TEXT } from './gpu.js';
 import { QUALITY, CUSTOM_QUALITY, resolveQuality, mergeQuality, qualityName, suggestQuality } from './quality.js';
 import { createAutoScale } from './resolution.js';
 import { ENGINE_MEMBERS } from './members.js';
-import { sinAO, sinContorno } from './flags.js';
+import { sinAO, sinContorno, esCielo, sinGI } from './flags.js';
+import { AMBIENT_DEFAULTS, mergeAmbient, lutKind } from './realism.js';
+import { createCascades } from './cascades.js';
+import { createLensPass } from './lens.js';
 import { HDRI_DEFAULTS, hdriKind, mergeHdri } from './hdri.js';
+import { GODRAYS_DEFAULTS, splitGodrays, godraysStatus } from './godrays.js';
+import { GodraysPass } from './godrays-pass.js';
+import { GI_DEFAULTS, PREVIEW_PROBES, mergeGi, giNeedsRebake, giBounds, giResolution, giBudget, giState } from './gi.js';
+import { createProbes } from './probes.js';
 import * as V from './view.js';
 import * as G from './gestures.js';
 import { SCHEMES, KEYS } from './gestures.js';
 import { VIEWS } from './view.js';
 
-export { PRESETS, resolvePreset, mergePreset, definePreset, ENGINE_MEMBERS, QUALITY, CUSTOM_QUALITY, resolveQuality, suggestQuality };
+export { PRESETS, TONE_MAPPINGS, resolvePreset, mergePreset, definePreset, ENGINE_MEMBERS, QUALITY, CUSTOM_QUALITY, resolveQuality, suggestQuality };
 export { EASINGS, VIEWS } from './view.js';
 export { SCHEMES, KEYS } from './gestures.js';
 
 /** @typedef {import('./presets.js').Preset} Preset */
 /** @typedef {'render' | 'clay' | 'wireframe' | 'normals' | 'matcap'} Mode */
+
+/** Cada tone mapping del preset, en three. */
+const TONOS = {
+  aces: THREE.ACESFilmicToneMapping, agx: THREE.AgXToneMapping, neutral: THREE.NeutralToneMapping,
+  linear: THREE.LinearToneMapping, reinhard: THREE.ReinhardToneMapping, cineon: THREE.CineonToneMapping, none: THREE.NoToneMapping,
+};
+
+/**
+ * El radio del filtro de las sombras, en texeles del mapa: con PCFShadowMap de three ≥ r186 (un disco
+ * de Vogel de 5 muestras con PCF por hardware), 2 da un borde parecido al PCFSoftShadowMap de antes.
+ */
+const SOMBRA_SUAVE = 2;
 
 /** Los modos de vista. 'render' es la escena con sus materiales; los otros pisan el material de todo. */
 export const MODES = /** @type {readonly Mode[]} */ (Object.freeze(['render', 'clay', 'wireframe', 'normals', 'matcap']));
@@ -83,7 +104,9 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   const prBase = pixelRatio ?? Math.min(window.devicePixelRatio, 2);
   renderer.setPixelRatio(prBase);
   renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  // PCF (PCFSoftShadowMap ya no existe desde r186): la suavidad sale de shadow.radius (SOMBRA_SUAVE)
+  renderer.shadowMap.type = THREE.PCFShadowMap;
+  // el tone mapping sale del preset (preset.toneMapping, 'aces' en los de fábrica)
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   if (!esCanvas) container.appendChild(renderer.domElement);
   const [w0, h0] = medida();
@@ -117,6 +140,26 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   /** Cada pedido nuevo invalida a los que todavía están cargando. */
   let hdriPedido = 0;
 
+  // la luz ambiente capturada (motor.ambient): las opciones (null: apagada), el cubo donde se
+  // captura, su versión PMREM (si se pidió como entorno) y si ya hay una captura lista
+  /** @type {import('./realism.js').AmbientOptions | null} */ let ambOpts = null;
+  /** @type {THREE.WebGLCubeRenderTarget | null} */ let ambCubo = null;
+  /** @type {THREE.CubeCamera | null} */ let ambCamara = null;
+  /** @type {THREE.WebGLRenderTarget | null} */ let ambEntorno = null;
+  let ambListo = false, ambPedido = 0, ambReloj = 0;
+  /** @type {Promise<any> | null} */ let ambCaptura = null;
+
+  // la iluminación global horneada (motor.gi): las opciones (null: apagada), las grillas de sondas,
+  // quién espera que termine el horneado y con qué modo se horneó (render o clay)
+  /** @type {import('./gi.js').GiOptions | null} */ let giOpts = null;
+  /** @type {ReturnType<typeof createProbes> | null} */ let giSondas = null;
+  /** @type {((s: any) => void)[]} */ let giEsperan = [];
+  /** @type {((fraction: number, state: any) => void) | null} */ let giAlAvanzar = null;
+  /** @type {import('./gi.js').Box | null} */ let giCaja = null;
+  let giAvance = 0, giPorCuadro = 4, giPedido = 0, giConPrevia = false;
+  /** @type {'render' | 'clay'} */ let giLook = 'render';
+  /** @type {string | null} */ let giRazon = null;
+
   /** Lo de la app, si no quiere colgarlo directo de la escena. */
   const content = new THREE.Group();
   content.name = 'content';
@@ -131,7 +174,14 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   const hemi = new THREE.HemisphereLight();
   const sun = new THREE.DirectionalLight();
   sun.shadow.bias = -0.0004;
+  sun.shadow.radius = SOMBRA_SUAVE;
   estudio.add(hemi, sun, sun.target);
+  /** La sombra del sol en cascadas (quality({ cascades })): con ellas, el sol de arriba no se dibuja. @type {ReturnType<typeof createCascades> | null} */
+  let cascadas = null;
+  /** La luz ambiente capturada de la escena (motor.ambient): reemplaza o se suma a la hemisférica. */
+  const sonda = new THREE.LightProbe();
+  sonda.intensity = 0;
+  estudio.add(sonda);
   /** @type {THREE.Mesh | null} */ let floor = null;
   /** @type {THREE.GridHelper | null} */ let grid = null;
 
@@ -158,6 +208,15 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   composer.setSize(w0, h0);
   const renderPass = new RenderPass(scene, camera);
   composer.addPass(renderPass);
+  // luz volumétrica (godrays.js): justo después de la escena, que deja su color y su profundidad
+  /** La luz de los rayos: el sol, o la que pasó la app (godrays({ light })). @type {import('./godrays-pass.js').GodraysLight | null} */
+  let luzRayos = null;
+  // con cascadas, el sol de siempre no se dibuja ni actualiza su sombra: los rayos usan la cascada
+  // más grande (la que cubre toda la zona); una luz propia de la app manda sobre las dos
+  const luzDeRayos = () => luzRayos ?? (cascadas ? cascadas.lights[cascadas.lights.length - 1] : sun);
+  const estadoRayos = () => godraysStatus({ look: P.godrays, quality: Q.godrays, mode: modo, shadows: luzDeRayos().castShadow });
+  const rayosPass = new GodraysPass({ area, camera: () => activa, light: () => luzDeRayos(), look: () => P.godrays, steps: () => Q.godraysSteps, scale: () => Q.godraysResolution, active: () => estadoRayos().active });
+  composer.addPass(rayosPass);
   // oclusión ambiental (GTAO): los rincones, las uniones y lo que apoya en el piso se oscurecen
   // donde la luz del ambiente casi no llega. Justo después de la escena, antes de contornos y bloom.
   const aoPass = new GTAOPass(scene, camera, w0, h0);
@@ -168,6 +227,12 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   composer.addPass(aoPass);
   const edgePass = createEdgePass(renderer, scene, camera);
   composer.addPass(edgePass);
+  // profundidad de campo (preset.effects.dof): sobre la escena en lineal, antes del bloom y de los
+  // contornos (la selección no se desenfoca). Vuelve a dibujar la profundidad: sin los espejos.
+  const dofPass = new BokehPass(scene, camera, { focus: area, aperture: 0, maxblur: 0.01 });
+  dofPass.enabled = false;
+  escondiendo(dofPass, sinContorno);
+  composer.addPass(dofPass);
   // bloom: lo que pasa de `threshold` (en lineal: un emisivo con intensidad > 1, un reflejo del
   // sol) se derrama alrededor. Antes de los contornos, para que la selección no brille.
   const bloomPass = new UnrealBloomPass(new THREE.Vector2(w0, h0), 0.8, 0.4, 0.9);
@@ -197,6 +262,12 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   /** Un contorno angosto por objeto: marca las costuras entre piezas que se tocan. @type {OutlinePass[]} */
   const detalles = [];
   composer.addPass(new OutputPass());
+  // después del tone mapping, sobre la imagen como se ve: la gradación (LUT) y la lente (viñeta, grano)
+  const lutPass = new LUTPass({ intensity: 1 });
+  lutPass.enabled = false;
+  composer.addPass(lutPass);
+  const lensPass = createLensPass();
+  composer.addPass(lensPass);
 
   // ---------- preset ----------
   /** @type {Preset} */ let P = resolvePreset(preset);
@@ -229,14 +300,16 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
     scene.backgroundIntensity = fondoHdri ? hdriOpts.intensity : 1;
     scene.fog = !fondoHdri && vis.fog && P.fog ? new THREE.Fog(P.sky && vis.sky ? P.sky.bottom : bg, P.fog.near * area, P.fog.far * area) : null;
     sun.castShadow = P.sun.shadows && vis.shadows && Q.shadows;
+    aplicarCascadas();
     if (grid) grid.visible = vis.grid;
     if (floor) floor.visible = vis.floor && (modo === 'render' || modo === 'clay');
   }
 
   /** Con HDRI, el HDRI ilumina y se refleja; sin él, el entorno de estudio con la intensidad del preset. */
   function aplicarEntorno() {
-    scene.environment = hdriTex && hdriPmrem ? hdriPmrem.texture : entornoBase;
-    scene.environmentIntensity = hdriTex ? hdriOpts.intensity : P.environment.intensity;
+    const capturado = !hdriTex && ambOpts?.environment && ambEntorno ? ambEntorno : null;
+    scene.environment = hdriTex && hdriPmrem ? hdriPmrem.texture : capturado ? capturado.texture : entornoBase;
+    scene.environmentIntensity = (hdriTex ? hdriOpts.intensity : capturado && ambOpts ? ambOpts.environmentIntensity : P.environment.intensity) * (giOpts?.enabled ? giOpts.environment : 1);
     const rot = THREE.MathUtils.degToRad(hdriTex ? hdriOpts.rotation : 0);
     scene.environmentRotation.set(0, rot, 0);
     scene.backgroundRotation.set(0, rot, 0);
@@ -245,8 +318,10 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   function aplicarPreset() {
     aplicarEntorno();
     renderer.toneMappingExposure = P.exposure;
+    renderer.toneMapping = TONOS[P.toneMapping];
 
-    hemi.color.set(P.hemisphere.sky); hemi.groundColor.set(P.hemisphere.ground); hemi.intensity = P.hemisphere.intensity;
+    hemi.color.set(P.hemisphere.sky); hemi.groundColor.set(P.hemisphere.ground);
+    aplicarAmbiente();
     sun.color.set(P.sun.color); sun.intensity = P.sun.intensity;
     const d = new THREE.Vector3(...P.sun.direction).normalize();
     sun.position.copy(d.multiplyScalar(area * 1.1));
@@ -280,8 +355,279 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
     aplicarBordes(P.edges);
     aplicarBloom(P.bloom);
     aplicarAO(P.ao);
+    // un LUT que no carga no rompe el resto del preset: queda sin LUT y avisa
+    aplicarEfectos(P.effects)?.catch((err) => console.error(err));
     aplicarModo();
   }
+
+  // ---------- luz ambiente capturada ----------
+  /** La hemisférica del preset, menos lo que reemplaza la luz capturada. */
+  function aplicarAmbiente() {
+    const capturada = !!ambOpts && ambListo;
+    // con la iluminación global, la grilla ya tiene la luz del cielo: queda una parte (gi.ambient)
+    const conGi = giOpts?.enabled ? giOpts.ambient : 1;
+    hemi.intensity = P.hemisphere.intensity * (capturada && ambOpts ? ambOpts.hemisphere : 1) * conGi;
+    sonda.intensity = (capturada && ambOpts ? ambOpts.intensity : 0) * conGi;
+  }
+  function estadoAmbiente() {
+    return { active: !!ambOpts, ready: ambListo, ...(ambOpts ?? AMBIENT_DEFAULTS) };
+  }
+  function soltarAmbiente() {
+    ++ambPedido;
+    ambOpts = null; ambListo = false; ambCaptura = null;
+    ambCubo?.dispose(); ambEntorno?.dispose();
+    ambCubo = null; ambCamara = null; ambEntorno = null;
+  }
+  /**
+   * Captura el entorno en un cubo desde `position` (con solo el cielo, o con todo lo que se ve) y
+   * lo pasa a la sonda de luz (armónicos esféricos) y, si se pidió, al entorno PMREM.
+   */
+  async function capturarAmbiente() {
+    const o = /** @type {import('./realism.js').AmbientOptions} */ (ambOpts);
+    const pedido = ++ambPedido;
+    if (!ambCubo || ambCubo.width !== o.size) {
+      ambCubo?.dispose();
+      ambCubo = new THREE.WebGLCubeRenderTarget(o.size, { type: THREE.HalfFloatType });
+      ambCamara = new THREE.CubeCamera(area / 250, area * 32, ambCubo);
+    }
+    const cam = /** @type {THREE.CubeCamera} */ (ambCamara);
+    cam.position.set(...(o.position ?? [0, area * 0.1, 0]));
+    cam.updateMatrixWorld();
+    // lo que no entra se esconde mientras se captura: la grilla siempre; con 'sky', todo lo que
+    // no es fondo ni cielo. La propia sonda no ilumina su captura (si no, se realimenta).
+    const cielo = new Set();
+    if (o.source === 'sky') scene.traverse((x) => { if (esCielo(/** @type {any} */ (x))) x.traverse((h) => { cielo.add(h); }); });
+    /** @type {THREE.Object3D[]} */ const escondidos = [];
+    scene.traverse((x) => {
+      const dibuja = /** @type {any} */ (x).isMesh || /** @type {any} */ (x).isLine || /** @type {any} */ (x).isPoints || /** @type {any} */ (x).isSprite;
+      if (!x.visible || !dibuja) return;
+      if (x === grid || (o.source === 'sky' && !cielo.has(x))) { x.visible = false; escondidos.push(x); }
+    });
+    const intensidadSonda = sonda.intensity;
+    sonda.intensity = 0;
+    try { cam.update(renderer, scene); } finally {
+      for (const x of escondidos) x.visible = true;
+      sonda.intensity = intensidadSonda;
+    }
+    let LightProbeGenerator;
+    try { ({ LightProbeGenerator } = await import('three/addons/lights/LightProbeGenerator.js')); } catch (e) {
+      throw new Error(`no se pudo cargar LightProbeGenerator (¿"three/addons/" está en el importmap?): ${String(/** @type {Error} */ (e).message ?? e)}`);
+    }
+    const leida = await LightProbeGenerator.fromCubeRenderTarget(renderer, ambCubo);
+    if (pedido !== ambPedido || !ambOpts) return estadoAmbiente();   // la apagaron o llegó otra captura
+    sonda.sh.copy(leida.sh);
+    if (ambOpts.environment) {
+      const env = pmrem.fromCubemap(/** @type {THREE.WebGLCubeRenderTarget} */ (ambCubo).texture);
+      ambEntorno?.dispose();
+      ambEntorno = env;
+    } else { ambEntorno?.dispose(); ambEntorno = null; }
+    ambListo = true;
+    aplicarAmbiente();
+    aplicarEntorno();
+    return estadoAmbiente();
+  }
+
+  // ---------- iluminación global horneada (gi.js, probes.js) ----------
+  function estadoGi() {
+    return giState(giOpts, giSondas?.state, { progress: giAvance, box: giCaja, look: giLook, reason: giRazon });
+  }
+  /** Avisa a los que esperan el horneado. */
+  function giAvisar() {
+    const e = giEsperan; giEsperan = [];
+    const st = estadoGi();
+    for (const fn of e) fn(st);
+  }
+  function apagarGi() {
+    ++giPedido;
+    giSondas?.dispose();
+    giOpts = null; giCaja = null; giAvance = 0;
+    aplicarAmbiente(); aplicarEntorno();
+    giAvisar();
+  }
+  /** La caja de lo que se hornea y las dos resoluciones (vista previa y fina). */
+  function planGi() {
+    const o = /** @type {import('./gi.js').GiOptions} */ (giOpts);
+    const c = cajaDe(undefined);
+    const content = c.isEmpty() ? null : { min: /** @type {[number, number, number]} */ (c.min.toArray()), max: /** @type {[number, number, number]} */ (c.max.toArray()) };
+    const caja = giBounds(o.bounds, { content, area, floor: floor && vis.floor ? 0 : null });
+    const max = /** @type {ReturnType<typeof createProbes>} */ (giSondas).maxProbes;
+    const fine = giResolution(caja, o.resolution, { probes: o.probes, max });
+    const totalFina = fine[0] * fine[1] * fine[2];
+    const preview = o.preview && totalFina > PREVIEW_PROBES * 1.5 ? giResolution(caja, null, { probes: PREVIEW_PROBES, max }) : null;
+    return { caja, fine, preview };
+  }
+  /** Empieza a hornear (o vuelve a empezar): una Promise del estado cuando termina. */
+  async function hornearGi() {
+    const pedido = ++giPedido;
+    const espera = new Promise((ok) => giEsperan.push(ok));
+    try {
+      if (!giSondas) giSondas = createProbes({ renderer, scene, parent: estudio });
+      await giSondas.load();
+      giRazon = null;
+    } catch (e) {
+      giRazon = String(/** @type {Error} */ (e).message ?? e);
+      giAvisar();
+      throw e;
+    }
+    if (pedido !== giPedido || !giOpts?.enabled) return espera;   // llegó otro pedido mientras cargaba
+    giSondas.setIntensity(giOpts.intensity);
+    giSondas.setVisible(true);
+    giSondas.setHelper(giOpts.helper);
+    const { caja, fine, preview } = planGi();
+    giCaja = caja;
+    giLook = modo === 'clay' ? 'clay' : 'render';
+    giAvance = 0;
+    giConPrevia = !!preview;
+    giSondas.start({ bounds: caja, preview, fine, bounces: giOpts.bounces, size: giOpts.size, near: area / 1000, far: area * 16 });
+    return espera;
+  }
+  /**
+   * Prepara la escena para que las sondas la capturen y corre `capturar`: sin lo que no va (líneas,
+   * espejos, lo marcado noRender / noGI, la ayuda de las sondas), sin niebla, con las cascadas
+   * cubriendo toda la caja y, en clay, con el material de clay.
+   * @param {() => void} capturar
+   */
+  function alrededorGi(capturar) {
+    /** @type {THREE.Object3D[]} */ const escondidos = [];
+    scene.traverse((o) => { if (o.visible && sinGI(/** @type {any} */ (o))) { o.visible = false; escondidos.push(o); } });
+    const ayuda = giSondas?.helper;
+    if (ayuda?.visible) { ayuda.visible = false; escondidos.push(ayuda); }
+    const niebla = scene.fog;
+    scene.fog = null;
+    const caja = new THREE.Box3().set(new THREE.Vector3(...(giCaja?.min ?? [0, 0, 0])), new THREE.Vector3(...(giCaja?.max ?? [1, 1, 1])));
+    const deshacer = cascadas?.forBake(caja);
+    try {
+      if (modo === 'clay') conModo(capturar); else capturar();
+    } finally {
+      deshacer?.();
+      scene.fog = niebla;
+      for (const o of escondidos) o.visible = true;
+    }
+  }
+  /** Un pedazo del horneado por cuadro. @param {number} dt */
+  function pasoGi(dt) {
+    if (!giSondas?.state.baking || !giOpts?.enabled) return;
+    const n = giOpts.budget === 'auto' ? (giPorCuadro = giBudget(giPorCuadro, dt * 1000)) : giOpts.budget;
+    let r;
+    try { r = giSondas.step(n, alrededorGi); } catch (e) {
+      giSondas.cancel();
+      giRazon = String(/** @type {Error} */ (e).message ?? e);
+      console.error('gi: el horneado falló', e);
+      giAvisar();
+      return;
+    }
+    if (!r) return;
+    giAvance = !giConPrevia ? r.progress : r.stage === 'preview' ? r.progress * 0.1 : 0.1 + r.progress * 0.9;
+    if (!giSondas.state.baking) giAvance = 1;
+    try { giAlAvanzar?.(giAvance, estadoGi()); } catch (e) { console.error('gi.onProgress falló', e); }
+    if (!giSondas.state.baking) giAvisar();
+  }
+
+  // ---------- sombras en cascada ----------
+  /** Prende, apaga o rehace las cascadas según la calidad y si hay sombras. */
+  function aplicarCascadas() {
+    const quiere = Q.cascades > 0 && P.sun.shadows && vis.shadows && Q.shadows;
+    if (cascadas && (!quiere || cascadas.csm.cascades !== Q.cascades)) { cascadas.dispose(); cascadas = null; }
+    if (quiere && !cascadas) cascadas = createCascades({ parent: estudio, area, cascades: Q.cascades, mapSize: Q.shadowMapSize, camera: activa, radius: SOMBRA_SUAVE });
+    if (cascadas) cascadas.setMapSize(Q.shadowMapSize);
+    // con cascadas, ellas son el sol (una luz por cascada); el sol de siempre queda para el render final
+    sun.visible = !cascadas;
+    // las sombras se dibujan una vez por cuadro, no una vez por pasada (los contornos, el AO y la
+    // profundidad de campo vuelven a dibujar la escena): con 3 o 4 mapas, eso pesa
+    renderer.shadowMap.autoUpdate = !cascadas;
+  }
+
+  const _sol = new THREE.Vector3();
+  /** Lo que se ajusta justo antes de dibujar: las cascadas siguen a la cámara y al sol; el foco, a lo enfocado. */
+  function prepararCuadro() {
+    // en ortográfica la cámara está más atrás que la distancia que da la escala
+    const distancia = activa.position.distanceTo(objetivo);
+    if (cascadas) {
+      cascadas.patch(scene, [pisadores.clay]);
+      const desde = Math.max(activa.near, distancia - area * 2);
+      cascadas.update(activa, {
+        direction: _sol.set(...P.sun.direction).normalize(), color: sun.color, intensity: sun.intensity,
+        castShadow: true, start: desde, far: Math.min(activa.far, distancia + area * 2),
+      });
+      renderer.shadowMap.needsUpdate = true;
+    }
+    if (dofPass.enabled) {
+      const f = P.effects.focus;
+      const extra = activa === orto ? distancia - distanciaOrto : 0;
+      const d = Math.max(activa.near, f === 'target' ? distancia : typeof f === 'number' ? f + extra : activa.position.distanceTo(_sol.set(...f)));
+      dofPass.uniforms.focus.value = d;
+      // la apertura es relativa a la distancia de foco: el mismo preset sirve en cm o en m
+      dofPass.uniforms.aperture.value = P.effects.aperture / d;
+      dofPass.uniforms.maxblur.value = P.effects.maxBlur;
+    }
+  }
+
+  // ---------- efectos de cámara: LUT, viñeta, grano, profundidad de campo ----------
+  /** El LUT puesto (Data3DTexture), de dónde vino, y si lo cargó el motor (y lo suelta él). */
+  /** @type {THREE.Data3DTexture | null} */ let lutTex = null;
+  /** @type {string | null} */ let lutFuente = null;
+  let lutPropio = false, lutPedido = 0;
+  /** @param {string} url @returns {Promise<THREE.Data3DTexture>} */
+  async function cargarLut(url) {
+    const kind = lutKind(url);
+    try {
+      const r = kind === 'cube'
+        ? await new (await import('three/addons/loaders/LUTCubeLoader.js')).LUTCubeLoader().loadAsync(url)
+        : await new (await import('three/addons/loaders/LUT3dlLoader.js')).LUT3dlLoader().loadAsync(url);
+      return r.texture3D;
+    } catch (e) {
+      throw new Error(`no se pudo cargar el LUT ${url}: ${String(/** @type {Error} */ (e).message ?? e)}`);
+    }
+  }
+  /** @param {THREE.Data3DTexture | null} tex @param {string | null} fuente @param {boolean} propio */
+  function ponerLut(tex, fuente, propio) {
+    if (lutPropio && lutTex !== tex) lutTex?.dispose();
+    lutTex = tex; lutFuente = fuente; lutPropio = propio;
+    lutPass.lut = tex;
+  }
+  /** La URL que se está cargando, y su Promise. @type {string | null} */ let lutCargando = null;
+  /** @type {Promise<void> | null} */ let lutPromesa = null;
+  /** Un LUT que pasó la app como textura (motor.effects({ lut: textura })): queda hasta otro LUT o setPreset. @type {THREE.Data3DTexture | null} */
+  let lutExterno = null;
+  /**
+   * Aplica los efectos; si hay que cargar el LUT, devuelve la Promise de la carga.
+   * @param {Partial<Preset['effects']>} e @returns {Promise<void> | null}
+   */
+  function aplicarEfectos(e) {
+    lensPass.set(e);
+    if (e.lutIntensity !== undefined) lutPass.intensity = e.lutIntensity;
+    if (e.dof !== undefined) dofPass.enabled = e.dof;
+    /** @type {Promise<void> | null} */ let carga = null;
+    if (e.lut !== undefined) {
+      const quiere = e.lut ?? lutExterno;
+      if (quiere === null) {
+        if (lutTex || lutCargando) { ++lutPedido; lutCargando = null; ponerLut(null, null, false); }
+      } else if (typeof quiere !== 'string') {
+        if (lutTex !== quiere) { ++lutPedido; lutCargando = null; ponerLut(quiere, null, false); }
+      } else if (quiere === lutCargando) {
+        carga = lutPromesa;
+      } else if (!(quiere === lutFuente && lutTex)) {
+        const pedido = ++lutPedido;
+        lutCargando = quiere;
+        carga = lutPromesa = cargarLut(quiere).then((tex) => {
+          if (pedido !== lutPedido) { tex.dispose(); return; }   // llegó otro pedido mientras tanto
+          lutCargando = null;
+          ponerLut(tex, quiere, true);
+          lutPass.enabled = lutPass.intensity > 0;
+        }, (err) => {
+          // queda el LUT que había: si no, cada tweak() volvería a pedir el archivo que no está
+          if (pedido === lutPedido) { lutCargando = null; P.effects.lut = lutFuente; }
+          throw err;
+        });
+      }
+    }
+    lutPass.enabled = !!lutTex && lutPass.intensity > 0;
+    return carga;
+  }
+  function estadoEfectos() {
+    return { ...structuredClone(P.effects), lut: P.effects.lut ?? (lutExterno ? 'texture' : null), lutReady: !!lutTex };
+  }
+
 
   // ---------- HDRI ----------
   function estadoHdri() {
@@ -298,7 +644,7 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   async function cargarHdri(url, tipo) {
     const kind = hdriKind(url, tipo);
     try {
-      if (kind === 'hdr') return await new (await import('three/addons/loaders/RGBELoader.js')).RGBELoader().loadAsync(url);
+      if (kind === 'hdr') return await new (await import('three/addons/loaders/HDRLoader.js')).HDRLoader().loadAsync(url);
       if (kind === 'exr') return await new (await import('three/addons/loaders/EXRLoader.js')).EXRLoader().loadAsync(url);
       const t = await new THREE.TextureLoader().loadAsync(url);
       t.colorSpace = THREE.SRGBColorSpace;
@@ -431,13 +777,21 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
   // ---------- el cuadro ----------
   /** @type {Set<(dt: number) => void>} */
   const alCuadro = new Set();
-  const reloj = new THREE.Clock();
-  renderer.setAnimationLoop(() => {
-    const dt = reloj.getDelta();
+  const reloj = new THREE.Timer();
+  renderer.setAnimationLoop((t) => {
+    const dt = reloj.update(t).getDelta();
     if (auto) { const n = auto.sample(dt * 1000); if (n !== null) aplicarEscala(n); }
     pasoVista(dt);
     ajustarNiebla();
     for (const fn of alCuadro) fn(dt);
+    if (ambOpts?.every && !ambCaptura && (ambReloj += dt) >= ambOpts.every) {
+      ambReloj = 0;
+      ambCaptura = capturarAmbiente().catch((err) => console.error(err)).finally(() => { ambCaptura = null; });
+    }
+    lensPass.tick(dt, camera.aspect);
+    // antes de prepararCuadro: el horneado acomoda las cascadas a su modo, y prepararCuadro las vuelve a la cámara
+    pasoGi(dt);
+    prepararCuadro();
     conModo(() => composer.render());
     if (overlay.children.length) {
       renderer.autoClear = false;
@@ -504,6 +858,9 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
     aoPass.camera = c;
     for (const m of [aoPass.gtaoMaterial, aoPass.depthRenderMaterial]) { m.defines.PERSPECTIVE_CAMERA = c === camera ? 1 : 0; m.needsUpdate = true; }
     edgePass.camera = c;
+    dofPass.camera = c;
+    dofPass.materialBokeh.defines.PERSPECTIVE_CAMERA = c === camera ? 1 : 0;
+    dofPass.materialBokeh.needsUpdate = true;
     for (const o of [seleccion, ...detalles]) contornoPara(o);
   }
   /** @param {OutlinePass} o */
@@ -1095,6 +1452,7 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
     }
     if (sun.shadow.mapSize.x !== Q.shadowMapSize) { sun.shadow.mapSize.set(Q.shadowMapSize, Q.shadowMapSize); sun.shadow.map?.dispose(); sun.shadow.map = null; }
     sun.castShadow = P.sun.shadows && vis.shadows && Q.shadows;
+    aplicarCascadas();
     aoPass.enabled = Q.ao;
     aoPass.updateGtaoMaterial({ samples: Q.aoSamples });
     bloomPass.enabled = Q.bloom;
@@ -1121,7 +1479,7 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
      * Cambia cómo se ve: un nombre de PRESETS, un objeto completo, o `{ extends, … }`.
      * @param {string | Record<string, any>} p
      */
-    setPreset(p) { P = resolvePreset(p); aplicarPreset(); return motor; },
+    setPreset(p) { P = resolvePreset(p); lutExterno = null; aplicarPreset(); return motor; },
     /** Pisa algunos valores del preset actual: `motor.tweak({ sun: { intensity: 3 } })`. @param {Record<string, any>} over */
     tweak(over) { P = mergePreset(P, over); aplicarPreset(); return motor; },
 
@@ -1130,7 +1488,12 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
     /** @param {Mode} m */
     setMode(m) {
       if (!MODES.includes(m)) throw new Error(`modo desconocido: ${String(m)} (van ${MODES.join(', ')})`);
-      modo = m; aplicarModo(); return motor;
+      modo = m; aplicarModo();
+      // la luz horneada depende de los materiales: en clay se hornea con clay, y al volver, con los de verdad
+      // (normals, wireframe y matcap no tienen luz: no hace falta)
+      const look = m === 'clay' ? 'clay' : m === 'render' ? 'render' : giLook;
+      if (giOpts?.enabled && giSondas && look !== giLook) hornearGi().catch((e) => console.error(e));
+      return motor;
     },
 
     /**
@@ -1237,6 +1600,129 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
     },
 
     /**
+     * La luz ambiente tomada de la escena: captura el entorno en un cubo desde un punto (con solo
+     * el cielo o con todo lo que se ve), lo vuelve una sonda de luz que reemplaza (o se suma a) la
+     * hemisférica del preset y, si se pide, el entorno que se refleja. Para que un cielo propio de
+     * la app (un domo con ShaderMaterial, el Sky de three: marcado con `userData.sky`) ilumine con
+     * su color de verdad.
+     *
+     *   await motor.ambient({ source: 'sky' });              // captura ahora
+     *   motor.ambient({ every: 2 });                         // y cada 2 s (el cielo cambia)
+     *   motor.ambient({ hemisphere: 0.3, environment: true });
+     *   await motor.ambient({});                             // volver a capturar ya
+     *   motor.ambient(null);                                 // volver a la hemisférica del preset
+     *
+     * Opciones (ver realism.js): `source` ('sky' | 'scene'), `position` ([x, y, z]; por defecto el
+     * centro de la zona), `intensity`, `hemisphere` (0: la reemplaza; 1: se suman), `environment`,
+     * `environmentIntensity`, `every` (segundos; 0: solo a mano) y `size`. Cada llamada con
+     * opciones captura de nuevo y devuelve una Promise del estado; sin argumentos, cómo está.
+     * @param {Partial<import('./realism.js').AmbientOptions> | null} [o]
+     */
+    ambient(o) {
+      if (o === undefined) return estadoAmbiente();
+      if (o === null) { soltarAmbiente(); aplicarAmbiente(); aplicarEntorno(); return Promise.resolve(estadoAmbiente()); }
+      const nuevas = mergeAmbient(ambOpts ?? { ...AMBIENT_DEFAULTS }, o);
+      ambOpts = nuevas;
+      ambReloj = 0;
+      if (!nuevas.environment && ambEntorno) { ambEntorno.dispose(); ambEntorno = null; aplicarEntorno(); }
+      aplicarAmbiente();
+      return capturarAmbiente();
+    },
+
+    /**
+     * La iluminación global horneada: una grilla de sondas de luz (LightProbeGridWebGL de three)
+     * que guarda la luz que llega a cada punto, rebotes incluidos, y la reparte en los materiales
+     * estándar por posición: el sangrado de color (un piso rojo tiñe la pared), rincones más oscuros.
+     * Se hornea de a pedazos (`budget` sondas por cuadro), primero una grilla gruesa y después la
+     * fina; mientras tanto queda la luz anterior. Con la grilla prendida, la ambiente del preset
+     * baja a `ambient` y el entorno a `environment` (la grilla ya tiene la luz del cielo).
+     *
+     *   await motor.gi({ enabled: true });                    // hornea y avisa cuando termina
+     *   motor.gi({ bounds: { min, max }, resolution: [24, 8, 24], bounces: 2 });
+     *   motor.gi({ intensity: 1.5 });                         // sin volver a hornear
+     *   await motor.gi.rebake();                              // cambió el sol: volver a hornear
+     *   motor.gi(null);                                       // apagarla y soltar lo horneado
+     *
+     * Opciones (ver gi.js): `enabled`, `bounds` ('auto' | 'content' | { min, max }), `resolution`
+     * ([nx, ny, nz], un espaciado o null), `probes`, `bounces`, `intensity`, `ambient`,
+     * `environment`, `preview`, `budget` ('auto' | sondas por cuadro), `size`, `helper`; y en la
+     * llamada, `rebake: true` y `onProgress(fracción, estado)`. Cambiar la caja, la resolución, los
+     * rebotes o `rebake` hornea de nuevo; lo demás no. Devuelve una Promise del estado cuando
+     * termina el horneado (o enseguida, si no hacía falta); sin argumentos, el estado:
+     * `{ …opciones, active, baking, stage, progress, baked, grid, box, previewMs, ms, look, reason }`
+     * (`probes` es la opción pedida; `baked`, cuántas sondas tiene la grilla horneada).
+     * La luz no se rehornea sola: un cambio del sol (motor.tweak) se ve en la grilla al rehornear.
+     * @param {Partial<import('./gi.js').GiOptions> & { rebake?: boolean, onProgress?: ((fraction: number, state: any) => void) | null } | null} [o]
+     */
+    gi(o) {
+      if (o === undefined) return estadoGi();
+      if (o === null) { apagarGi(); return Promise.resolve(estadoGi()); }
+      const antes = giOpts;
+      const nuevas = mergeGi(giOpts ?? { ...GI_DEFAULTS }, o);
+      giOpts = nuevas;
+      if (o.onProgress !== undefined) giAlAvanzar = o.onProgress;
+      aplicarAmbiente(); aplicarEntorno();
+      if (!nuevas.enabled) {
+        ++giPedido;
+        giSondas?.cancel();
+        giSondas?.setVisible(false);
+        giAvisar();
+        return Promise.resolve(estadoGi());
+      }
+      if (giSondas) { giSondas.setIntensity(nuevas.intensity); giSondas.setHelper(nuevas.helper); giSondas.setVisible(true); }
+      const nunca = !giSondas?.state.probes && !giSondas?.state.baking;
+      if (!antes || !antes.enabled || o.rebake || nunca || giNeedsRebake(antes, nuevas)) return hornearGi();
+      if (giSondas?.state.baking) return new Promise((ok) => giEsperan.push(ok));
+      return Promise.resolve(estadoGi());
+    },
+
+    /**
+     * Los efectos de cámara (preset.effects), todos apagados de fábrica: `vignette` y `grain` (de 0
+     * a 1), `lut` (la URL de un .cube / .3dl, una Data3DTexture de la app, o null) con
+     * `lutIntensity`, y la profundidad de campo: `dof`, `focus` ('target', una distancia o un punto
+     * [x, y, z]), `aperture` y `maxBlur`. Con un LUT nuevo por URL devuelve una Promise del estado
+     * (se rechaza si no carga); si no, el estado. Sin argumentos, cómo está.
+     * @param {Partial<Omit<Preset['effects'], 'lut'>> & { lut?: string | THREE.Data3DTexture | null }} [e]
+     */
+    effects(e) {
+      if (e) {
+        const { lut, ...resto } = e;
+        const textura = lut && typeof lut === 'object' ? lut : null;
+        if (textura && !(/** @type {any} */ (textura).isData3DTexture)) throw new TypeError('effects.lut: va la URL de un .cube / .3dl, una THREE.Data3DTexture o null');
+        /** @type {Record<string, any>} */
+        const over = lut === undefined ? resto : { ...resto, lut: textura ? null : lut };
+        P = mergePreset(P, { effects: over });
+        if (lut !== undefined) lutExterno = textura;
+        const carga = aplicarEfectos(over);
+        if (carga) return carga.then(() => estadoEfectos());
+      }
+      return estadoEfectos();
+    },
+
+    /**
+     * La luz volumétrica (god rays): la luz del sol que se ve en el aire, cortada por las sombras.
+     * `{ enabled, density, maxDensity, distanceAttenuation, color, edgeStrength, edgeRadius, blur }`
+     * es el look (va al preset: `preset.godrays`, null apagado); `raymarchSteps` y `resolution`
+     * son de la calidad (godraysSteps, godraysResolution). `enabled: true` lo prende (y lo permite
+     * en la calidad), `false` lo saca del preset. `light`: otra luz con sombra (DirectionalLight o
+     * PointLight) en lugar del sol; null vuelve al sol. Sin argumentos, devuelve cómo está.
+     * @param {Partial<import('./godrays.js').GodraysLook> & { enabled?: boolean, raymarchSteps?: number, resolution?: number, light?: import('./godrays-pass.js').GodraysLight | null }} [g]
+     */
+    godrays(g) {
+      if (g) {
+        const { enabled, look, quality, light, hasLight } = splitGodrays(g);
+        const l = /** @type {any} */ (light);
+        if (hasLight && l !== null && l !== undefined && !((l.isDirectionalLight || l.isPointLight) && l.shadow)) throw new TypeError('godrays.light: va una DirectionalLight o PointLight con sombra (castShadow), o null para el sol');
+        if (enabled && !Q.godrays) quality.godrays = true;
+        if (Object.keys(quality).length) cambiarCalidad(quality);
+        if (hasLight) luzRayos = l ?? null;
+        if (enabled === false) P = mergePreset(P, { godrays: null });
+        else if (enabled || Object.keys(look).length) P = mergePreset(P, { godrays: look });
+      }
+      return { ...estadoRayos(), ...structuredClone(P.godrays ?? GODRAYS_DEFAULTS), raymarchSteps: Q.godraysSteps, resolution: Q.godraysResolution, light: luzRayos ? 'custom' : 'sun' };
+    },
+
+    /**
      * La calidad, como en un juego: 'baja' | 'media' | 'alta' (ver QUALITY), o ajustes sueltos
      * ({ antialias, shadows, shadowMapSize, ao, aoSamples, bloom, renderSamples, textures }) que
      * pisan la actual y la vuelven 'personalizada'. Sin argumentos, devuelve { name, …ajustes }:
@@ -1277,6 +1763,7 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
         composer.setSize(W, H);
         camera.aspect = W / H; camera.updateProjectionMatrix();
         if (activa === orto) ajustarOrto(distanciaOrto);
+        prepararCuadro();
         conModo(() => composer.render());
         return renderer.domElement.toDataURL(type, quality);
       } finally {
@@ -1291,7 +1778,20 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
      * three-gpu-pathtracer la primera vez. `onProgress(fracción, muestras)`; `signal` lo corta.
      * @param {import('./pathtracer.js').RenderOptions} [opts]
      */
-    render(opts) { return pathTrace({ scene, camera: activa, renderer, preset: () => P, samples: Q.renderSamples, hdri: () => (hdriTex ? { texture: hdriTex, intensity: hdriOpts.intensity } : null) }, opts); },
+    render(opts) {
+      return pathTrace({
+        scene, camera: activa, renderer, preset: () => P, samples: Q.renderSamples,
+        hdri: () => (hdriTex ? { texture: hdriTex, intensity: hdriOpts.intensity } : null),
+        // el path tracer toma las luces como están: con cascadas, el sol de una sola luz en vez de una por cascada
+        prepare: () => {
+          if (!cascadas) return () => {};
+          const luces = cascadas.lights;
+          for (const l of luces) l.visible = false;
+          sun.visible = true;
+          return () => { for (const l of luces) l.visible = true; sun.visible = !cascadas; };
+        },
+      }, opts);
+    },
 
     /**
      * En qué placa se está dibujando: { name, vendor, kind, buffer, pixelRatio, maxMSAA, antialias }.
@@ -1371,6 +1871,10 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
       composer.passes.forEach((p) => p.dispose?.());
       Object.values(pisadores).forEach((m) => m.dispose());
       soltarHdri();
+      soltarAmbiente();
+      giSondas?.dispose(); giSondas = null; giOpts = null;
+      cascadas?.dispose(); cascadas = null;
+      ponerLut(null, null, false);
       pmrem.dispose();
       renderer.dispose();
       if (!esCanvas) renderer.domElement.remove();
@@ -1379,6 +1883,8 @@ export function createEngine(target, { preset = 'studio', area = 250, fov = 38, 
     /** @param {{ print?: boolean }} [o] */
     help(o) { return help('Engine — cómo se ve la escena', ENGINE_MEMBERS, o); },
   };
+  /** Volver a hornear la iluminación global (lo mismo que gi({ rebake: true })). */
+  motor.gi.rebake = () => motor.gi({ rebake: true });
   aplicarCalidad();
   if (resolucionInicial !== 1) motor.resolution(resolucionInicial);
   return motor;

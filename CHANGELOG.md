@@ -1,5 +1,107 @@
 # Cambios
 
+## 0.10.0-rc.2 (pre-release)
+
+- Arreglo: al apagar las sombras en cascada, si otro parche (p. ej. una GI) se encadenó arriba en los materiales, ya no se le pisa: el de las cascadas queda inerte en la cadena.
+
+## 0.10.0-rc.1 (pre-release)
+
+Realismo, etapa 2: luz que rebota (iluminación global horneada) y three nuevo.
+
+- **Ruptura: three ≥ 0.187** (`peerDependencies`), three-gpu-pathtracer 0.0.28 justo (la última
+  con `WebGLPathTracer`) y three-mesh-bvh ≥ 0.10.1. `PCFShadowMap` con `shadow.radius` en lugar de
+  `PCFSoftShadowMap` (que three sacó), `HDRLoader` en lugar de `RGBELoader`, `THREE.Timer` en
+  lugar de `THREE.Clock`; los rayos leen el shadow map como `DepthTexture`. Los tres avisos que da
+  la 0.0.28 del path tracer (deprecado, `Clock`, `iridescenceThicknessRange`) se filtran mientras
+  arma el render, y solo esos. El importmap de los ejemplos y del README pasa a three 0.187.0.
+- **Iluminación global horneada** (`motor.gi`): una grilla de sondas de luz (`LightProbeGridWebGL`
+  de three, cargado a pedido) con rebotes y sangrado de color en los materiales con luz de three.
+  `await motor.gi({ enabled, bounds, resolution, probes, bounces, intensity, ambient, environment,
+  preview, budget, size, helper })`; `rebake: true` y `onProgress(fracción, estado)` van en la
+  llamada; `motor.gi.rebake()`; `motor.gi(null)` la apaga y suelta lo horneado; `motor.gi()` da el
+  estado (`{ …opciones, active, baking, stage, progress, baked, grid, box, previewMs, ms, look,
+  reason }`).
+- Horneado progresivo: `budget` sondas por cuadro (`'auto'` se ajusta para no bajar de ~30
+  cuadros por segundo), primero una vista previa de ~200 sondas y después la grilla fina; mientras
+  tanto queda la luz anterior. Un pedido nuevo corta al anterior.
+- Con la grilla prendida la ambiente del preset (hemisférica y la sonda de `motor.ambient`) baja a
+  `ambient` y el entorno a `environment` (0,1 de fábrica): la grilla ya tiene la luz del cielo.
+- Anda con sombras en cascada (se arregla el trozo de shader del CSM de three r187, que traía un
+  bloque viejo de la grilla y la dejaba sin efecto; el horneado estira las cascadas a toda la caja),
+  HDRI, `motor.ambient`, rayos, ortográfica y clay (en clay hornea con el material de clay; al
+  cambiar entre clay y render rehornea solo).
+- `userData.noGI`: lo que las sondas no ven (también lo `noRender`, líneas, puntos, sprites y
+  espejos).
+- No se rehornea sola con `motor.tweak({ sun })` ni al mover objetos: la app llama a
+  `gi.rebake()`. El render final (path tracing) no usa la grilla, un `ShaderMaterial` propio no la
+  recibe y lo metálico (`metalness` 1) no tiene difuso que iluminar.
+- `examples/gi.html`: una sala con ventana, piso rojo y pared verde, con el sol en controles
+  (rehornea al soltar), rebotes, cantidad de sondas, cascadas, ortográfica y ms de GPU; `?glb=URL`
+  carga un modelo propio. La sala usa `area` 450 para que la cámara de sombra del sol la cubra.
+- Costo (RTX 3060, 1080p): la sala hornea en 1,2–1,5 s (1440 sondas) y suma ~1 ms por cuadro en
+  media; una casa de 334 mallas, 1620 sondas en ~4,8 s, y suma ~0,3–0,7 ms.
+- Evaluados y no implementados: `SunLight` de three (sol con cascadas ajustadas a la vista, en el
+  renderer): se superpone con `quality({ cascades })` (CSM, que ya anda con la grilla y con los
+  rayos); pasarse a él queda para cuando el CSM de `three/addons` deje de servir. `unwrapUVs`
+  (desplegar UVs para lightmaps): un lightmap pide tocar la geometría de la app y hornear por
+  objeto; la grilla de sondas da luz indirecta sin tocar nada, y alcanza para lo que el motor muestra.
+
+## 0.9.0-rc.1 (pre-release)
+
+Realismo, etapa 1: un look más fotográfico sin ruido, todo opcional y con el look de siempre por
+defecto (ningún preset ni calidad de fábrica cambia).
+
+- **Tone mapping como dato del preset:** `preset.toneMapping`: `'aces'` (el de siempre, el de los
+  tres de fábrica), `'agx'`, `'neutral'`, `'linear'`, `'reinhard'`, `'cineon'` o `'none'`
+  (`TONE_MAPPINGS`). `motor.tweak({ toneMapping: 'agx' })`. El render final usa el mismo.
+- **Sombras del sol en cascada (CSM):** `motor.quality({ cascades: 2 | 3 | 4 })` (0 de fábrica:
+  la sombra única). Cada cascada es un mapa de `shadowMapSize`: nítida cerca de la cámara y lejos,
+  en una escena de cualquier tamaño (escala con `area`). Sigue al sol del preset en cada cuadro
+  (un `tweak({ sun })` se ve enseguida) y a la cámara que dibuja, también en ortográfica. El motor
+  parchea solo los materiales que reciben luz (los nuevos también, una sola vez; un
+  `onBeforeCompile` propio se encadena y no comparte programa con otros) y los deja como estaban
+  al apagarlas. Con cascadas, las sombras se dibujan una vez por cuadro y no una vez por pasada.
+  En el render final vuelve el sol de una sola luz. Sin sombras (`show({ shadows: false })`) no
+  hay cascadas.
+- **Luz ambiente desde la escena:** `motor.ambient({ source, position, intensity, hemisphere,
+  environment, environmentIntensity, every, size })` captura un cubo desde un punto, con solo el
+  cielo (`source: 'sky'`: el fondo y lo marcado con `userData.sky`, o el `Sky` de three) o con
+  todo (`'scene'`), y lo vuelve una `LightProbe` que reemplaza (`hemisphere: 0`) o se suma a la
+  hemisférica; con `environment: true`, también el entorno que se refleja (un HDRI manda sobre él).
+  `every: N` recaptura cada N segundos; cada llamada con opciones captura (una Promise);
+  `ambient(null)` vuelve a la hemisférica. `LightProbeGenerator` se carga a pedido.
+- **Efectos de cámara** (`preset.effects` y `motor.effects()`, apagados de fábrica): LUT (`.cube`
+  / `.3dl` por URL, cargado a pedido, o una `Data3DTexture` de la app) con `lutIntensity`, viñeta,
+  grano y profundidad de campo (`BokehPass`; `focus`: `'target'`, una distancia o un punto
+  `[x, y, z]`; `aperture` relativa a la distancia de foco). Orden: escena → AO → contorno fino →
+  DOF → bloom → selección → tone mapping → LUT → viñeta y grano. Si el LUT no carga, queda el que
+  había y la Promise se rechaza.
+- `pathTrace` acepta `prepare()` (lo usa el motor para cambiar las cascadas por el sol).
+- **Para la etapa siguiente (three nuevo):** el motor usa `PCFSoftShadowMap`, que three **depreca
+  en r186**; al subir de versión hay que pasar a `PCFShadowMap` (con `shadow.radius`) o
+  `VSMShadowMap`. Y el CSM de `three/addons` cambia en las versiones nuevas (`CSMShadowNode` para
+  WebGPU): revisar `src/cascades.js`.
+- Limitaciones: el render final no lleva LUT, viñeta, grano ni DOF (es la imagen del path tracer),
+  ni la luz ambiente capturada (usa el HDRI o el degradé del preset). La captura de ambient lee
+  la GPU (unos ms): con `every` chico se nota en una placa lenta.
+- **Luz volumétrica** (`motor.godrays`): rayos de luz del sol en el aire, cortados por las sombras.
+  Port de three-good-godrays 0.12.2 al EffectComposer de three (sin `postprocessing`): un raymarch
+  por píxel contra el shadow map, a media resolución, un blur bilateral y un compuesto que sube los
+  rayos respetando los bordes de profundidad. Va justo después de la escena; apagado no cuesta nada.
+- Sección `godrays` nueva en los presets: `null` en studio, warm y dark (**no cambia su look**).
+  Un preset propio la prende con `{ godrays: { density, maxDensity, distanceAttenuation, color,
+  edgeStrength, edgeRadius, blur } }` (lo que no dice sale de los valores por defecto).
+  `color: null` sigue al color y la intensidad del sol.
+- Ajustes de calidad nuevos: `godrays` (baja false, media y alta true), `godraysSteps` (24, 40,
+  60) y `godraysResolution` (0.25, 0.5, 0.5). Una calidad guardada de antes sigue andando (lo que
+  no trae sale de su base).
+- `godrays({ light })`: otra `DirectionalLight` o `PointLight` con sombra en lugar del sol (para
+  sombras en cascada u otra luz de la app).
+- Solo en el modo `render` y con sombras; el render final (path tracing) no tiene rayos.
+- Con sombras en cascada, los rayos usan solos la cascada más grande (el sol de siempre deja de actualizar su sombra).
+- `examples/godrays.html`: una sala con ventanas, techo y columnas, con el sol a contraluz.
+- `THIRD_PARTY.md` con la licencia zlib de three-good-godrays.
+
 ## 0.8.0-rc.2 (pre-release)
 
 - Arreglo en táctil: con `touch: { 1: null, 2: 'pan-zoom' }` (un dedo para la app, dos para la

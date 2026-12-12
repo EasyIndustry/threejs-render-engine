@@ -8,11 +8,11 @@
   <script type="importmap">
     {
       "imports": {
-        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
-        "three/examples/jsm/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
-        "three-mesh-bvh": "https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.8.3/build/index.module.js",
-        "three-gpu-pathtracer": "https://cdn.jsdelivr.net/npm/three-gpu-pathtracer@0.0.23/build/index.module.js"
+        "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+        "three/examples/jsm/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+        "three-mesh-bvh": "https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.10.1/build/index.module.js",
+        "three-gpu-pathtracer": "https://cdn.jsdelivr.net/npm/three-gpu-pathtracer@0.0.28/build/index.module.js"
       }
     }
   </script>
@@ -20,6 +20,9 @@
     html, body { height: 100%; margin: 0; overflow: hidden; font: 13px system-ui, sans-serif; }
     #barra { position: absolute; left: 12px; top: 12px; display: flex; gap: 6px; flex-wrap: wrap; max-width: calc(100% - 24px); }
     #barra button, #barra select { font: inherit; padding: 5px 9px; border-radius: 6px; border: 1px solid #0003; background: #fffd; cursor: pointer; }
+    #barra2 { position: absolute; left: 12px; bottom: 12px; display: flex; gap: 6px; flex-wrap: wrap; max-width: calc(100% - 24px); }
+    #barra2 button, #barra2 select { font: inherit; padding: 5px 9px; border-radius: 6px; border: 1px solid #0003; background: #fffd; cursor: pointer; }
+    #ms { position: absolute; right: 12px; top: 12px; font: 12px ui-monospace, monospace; background: #fffc; padding: 3px 6px; border-radius: 4px; }
     #salida { position: absolute; right: 12px; bottom: 12px; max-width: 40vw; border: 1px solid #0003; display: none; }
   </style>
 </head>
@@ -46,12 +49,27 @@
     <button id="guardar">guardar vista</button>
     <button id="volver">volver a la vista</button>
   </div>
+  <!-- realismo: tone mapping, sombras en cascada, luz ambiente capturada y efectos de cámara -->
+  <div id="barra2">
+    <select id="tono" title="tone mapping (preset.toneMapping)"></select>
+    <select id="cascadas" title="sombra del sol en cascadas (quality.cascades)"><option value="0">sombra única</option><option value="2">2 cascadas</option><option value="3">3 cascadas</option><option value="4">4 cascadas</option></select>
+    <select id="domo" title="un domo de cielo de la app (ShaderMaterial con userData.sky)"><option value="">sin domo</option><option value="#6fa8ff,#e9f1ff">domo celeste</option><option value="#ff9a4a,#ffe1b8">domo atardecer</option><option value="#3dbb6a,#d6ffe0">domo verde</option></select>
+    <button id="ambiente">ambiente capturado</button>
+    <button id="lut">LUT cálido</button>
+    <button id="vineta">viñeta</button>
+    <button id="grano">grano</button>
+    <button id="dof">profundidad de campo</button>
+    <a href="?grande" style="align-self: center">escena grande (área 3000)</a>
+  </div>
+  <div id="ms"></div>
   <img id="salida" alt="render" />
   <script type="module">
     import * as THREE from 'three';
-    import { createEngine, PRESETS, MODES } from '../src/index.js';
+    import { createEngine, PRESETS, MODES, TONE_MAPPINGS } from '../src/index.js';
 
-    const motor = createEngine(document.body, { preset: 'studio', area: 250 });
+    // ?grande: una escena de 60 m de radio en cm (área 3000), para las sombras en cascada
+    const grande = new URLSearchParams(location.search).has('grande');
+    const motor = createEngine(document.body, { preset: 'studio', area: grande ? 3000 : 250 });
     const mat = (color, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.55, ...extra });
     const piezas = [
       // un material por cara: el caso de varios materiales en una malla (ver porGrupo en pathtracer.js)
@@ -68,7 +86,21 @@
       piezas.push(pata);
     }
     for (const p of piezas) { p.castShadow = p.receiveShadow = true; motor.content.add(p); }
-    motor.frame();
+    if (grande) {
+      // columnas y cajas repartidas por toda la zona: sombras cerca (la mesa) y lejos
+      let semilla = 7;
+      const azar = () => ((semilla = (semilla * 16807) % 2147483647) / 2147483647);
+      for (let i = 0; i < 160; i++) {
+        const alto = 60 + azar() * 500, ancho = 30 + azar() * 120;
+        const c = new THREE.Mesh(new THREE.BoxGeometry(ancho, alto, ancho), mat(`hsl(${Math.round(azar() * 360)}, 25%, 65%)`));
+        const r = 250 + azar() * 2600, a = azar() * Math.PI * 2;
+        c.position.set(Math.cos(a) * r, alto / 2, Math.sin(a) * r);
+        c.castShadow = c.receiveShadow = true;
+        motor.content.add(c);
+      }
+      motor.view.set({ position: [180, 140, 260], target: [0, 40, 0] });
+      motor.view.limits({ maxDistance: 9000 });
+    } else motor.frame();
     motor.select([piezas[2]]);
 
     const preset = document.getElementById('preset'), modo = document.getElementById('modo');
@@ -120,7 +152,52 @@
     let guardada = JSON.stringify(motor.view.get());
     document.getElementById('guardar').onclick = () => { guardada = JSON.stringify(motor.view.get()); };
     document.getElementById('volver').onclick = () => motor.view.set(JSON.parse(guardada), { animate: true });
-    Object.assign(window, { motor, THREE, piezas });
+    // ---------- realismo ----------
+    const tono = document.getElementById('tono');
+    tono.innerHTML = TONE_MAPPINGS.map((t) => `<option>${t}</option>`).join('');
+    tono.onchange = () => motor.tweak({ toneMapping: tono.value });
+    document.getElementById('cascadas').onchange = (e) => motor.quality({ cascades: +e.target.value });
+    // un domo de cielo como lo haría una app: ShaderMaterial en motor.scene, marcado con userData.sky
+    const domo = new THREE.Mesh(new THREE.SphereGeometry(motor.camera.far * 0.45, 32, 16), new THREE.ShaderMaterial({
+      side: THREE.BackSide, depthWrite: false, fog: false,
+      uniforms: { arriba: { value: new THREE.Color() }, abajo: { value: new THREE.Color() } },
+      vertexShader: 'varying vec3 vDir; void main() { vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: 'uniform vec3 arriba, abajo; varying vec3 vDir; void main() { gl_FragColor = vec4(mix(abajo, arriba, smoothstep(-0.05, 0.5, vDir.y)), 1.0); }',
+    }));
+    domo.userData.sky = true; domo.userData.noEdge = true; domo.userData.noRender = true;
+    domo.visible = false;
+    motor.scene.add(domo);
+    document.getElementById('domo').onchange = (e) => {
+      const v = e.target.value;
+      domo.visible = !!v;
+      if (v) { const [a, b] = v.split(','); domo.material.uniforms.arriba.value.set(a); domo.material.uniforms.abajo.value.set(b); }
+      if (motor.ambient().active) motor.ambient({});
+    };
+    document.getElementById('ambiente').onclick = async (e) => {
+      const b = e.currentTarget;
+      const prendido = motor.ambient().active;
+      if (prendido) motor.ambient(null); else await motor.ambient({ source: 'sky', environment: true, every: 1 });
+      b.style.fontWeight = prendido ? '' : '700';
+    };
+    const alternar = (id, fn) => { document.getElementById(id).onclick = async (e) => { const b = e.currentTarget; const on = b.style.fontWeight !== '700'; await fn(on); b.style.fontWeight = on ? '700' : ''; }; };
+    alternar('lut', (on) => motor.effects({ lut: on ? './lut/calido.cube' : null }));
+    alternar('vineta', (on) => motor.effects({ vignette: on ? 0.6 : 0 }));
+    alternar('grano', (on) => motor.effects({ grain: on ? 0.35 : 0 }));
+    // foco en la pieza seleccionada (un punto que da la app)
+    alternar('dof', (on) => motor.effects({ dof: on, focus: piezas[2].position.toArray(), aperture: 0.03 }));
+    // ms por cuadro (con vsync, el piso es 16,7) y bench(n): n cuadros seguidos sin esperar a la
+    // pantalla, con la GPU sincronizada en cada uno: lo que cuesta de verdad
+    const ms = document.getElementById('ms');
+    let acum = 0, cuenta = 0;
+    motor.onFrame((dt) => { acum += dt; if (++cuenta === 30) { ms.textContent = `${((acum / cuenta) * 1000).toFixed(1)} ms/cuadro`; acum = cuenta = 0; } });
+    const gl = motor.renderer.getContext(), px = new Uint8Array(4);
+    window.bench = (n = 60) => {
+      motor.composer.render(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      const t = performance.now();
+      for (let i = 0; i < n; i++) { motor.renderer.shadowMap.needsUpdate = true; motor.composer.render(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); }
+      return +((performance.now() - t) / n).toFixed(2);
+    };
+    Object.assign(window, { motor, THREE, piezas, domo });
   </script>
 </body>
 </html>
